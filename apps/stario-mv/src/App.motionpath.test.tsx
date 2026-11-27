@@ -77,6 +77,8 @@ vi.mock("@tauri-apps/api/core", () => ({
           {
             layerId: "FRONT",
             corners: [[10, 10], [30, 10], [30, 30], [10, 30]],
+            // 親が 2 倍＝動かす量は親の座標で半分（MV-0010 決定5）
+            parentLinear: [2, 0, 0, 2],
             path: {
               firstFrame: 0,
               points: [[50, 25], [100, 35], [150, 25]],
@@ -154,7 +156,7 @@ describe("動きの道筋と取っ手（MV-0016 ⑦）", () => {
     expect(screen.queryByTestId("motion-path")).toBeNull();
   });
 
-  it("キーを掴む＝そのキーの位置（欄の画素÷倍率 0.5）・枠は動かさない", async () => {
+  it("キーを掴む＝そのキーの位置（欄の画素÷倍率 0.5÷親の 2 倍）・枠は動かさない", async () => {
     const ov = await selectFront();
     const box = screen.getByTestId("selection-box").querySelector("polygon")?.getAttribute("points");
     const key = screen.getByTestId("path-key-30");
@@ -167,22 +169,22 @@ describe("動きの道筋と取っ手（MV-0016 ⑦）", () => {
       fireEvent.pointerUp(ov, { clientX: r.x + 10, clientY: r.y });
     });
     const ks = posKeys(applied()[0]);
-    expect(ks[1].value).toEqual([320, 50]);
+    expect(ks[1].value).toEqual([310, 50]);
     expect(ks[0].value).toEqual([100, 50]);
   });
 
   it("取っ手を掴む＝その取っ手だけ", async () => {
     const ov = await selectFront();
     await dragPath(screen.getByTestId("path-in-30"), ov, 0, 5);
-    expect(posKeys(applied()[0])[1].spatialIn).toEqual([0, 50]);
+    expect(posKeys(applied()[0])[1].spatialIn).toEqual([0, 45]);
   });
 
   it("Alt＋キー＝取っ手を引き出す（出＝掴んだ向き・入り＝逆）", async () => {
     const ov = await selectFront();
     await dragPath(screen.getByTestId("path-key-0"), ov, 5, 0, true);
     const k = posKeys(applied()[0])[0];
-    expect(k.spatialOut).toEqual([10, 0]);
-    expect(k.spatialIn).toEqual([-10, 0]);
+    expect(k.spatialOut).toEqual([5, 0]);
+    expect(k.spatialIn).toEqual([-5, 0]);
     expect(k.value).toEqual([100, 50]);
   });
 
