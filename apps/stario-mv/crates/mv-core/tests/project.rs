@@ -578,4 +578,23 @@ fn 動きの道筋() {
     let mut still = l.clone();
     still.transform.position = Animatable::vector(&[5.0, 5.0]);
     assert_eq!(mv_core::eval::motion_path(c, &still).unwrap(), None);
+    still.transform.position = Animatable {
+        keyframes: Some(vec![pos_key(3, 1.0, 1.0, None, None)]),
+        ..Default::default()
+    };
+    assert_eq!(mv_core::eval::motion_path(c, &still).unwrap(), None);
+    // 長さ 0 と書かれた取っ手も出さない（キーの四角と重なって掴めない）
+    let mut zero = l.clone();
+    zero.parent_id = None;
+    zero.transform.position = Animatable {
+        keyframes: Some(vec![
+            pos_key(0, 0.0, 0.0, Some([0.0, 0.0]), None),
+            pos_key(5, 9.0, 0.0, None, None),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(
+        mv_core::eval::motion_path(c, &zero).unwrap().unwrap().keys[0].out,
+        None
+    );
 }
