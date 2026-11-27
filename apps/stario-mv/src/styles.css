@@ -669,4 +669,32 @@ input:focus-visible {
 .graph-empty {
   padding: 12px;
 }
+/* 動きの道筋と取っ手（MV-0016）＝⚠️ 地を塗らない（下に Rust が描いている） */
+.motion-path {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.mp-dot {
+  fill: #f0c060;
+}
+.mp-arm {
+  stroke: #f0c060;
+  stroke-width: 1;
+}
+.mp-key {
+  fill: #f0c060;
+  pointer-events: all;
+  cursor: move;
+}
+.mp-handle {
+  fill: #15171c;
+  stroke: #f0c060;
+  stroke-width: 1.5;
+  pointer-events: all;
+  cursor: move;
+}
 
