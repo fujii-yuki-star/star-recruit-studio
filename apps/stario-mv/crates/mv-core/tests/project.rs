@@ -515,3 +515,67 @@ fn モーションブラーの時刻() {
         "サンプルは 64 まで"
     );
 }
+
+fn pos_key(frame: i64, x: f64, y: f64, out: Option<[f64; 2]>, inn: Option<[f64; 2]>) -> Keyframe {
+    Keyframe {
+        frame,
+        value: AnimValue::Vector(vec![x, y]),
+        interpolation: Interpolation::Linear,
+        ease_out: None,
+        ease_in: None,
+        spatial_out: out.map(|d| d.to_vec()),
+        spatial_in: inn.map(|d| d.to_vec()),
+    }
+}
+
+/// MV-0016 決定1：道筋＝最初のキーから最後のキーまでのフレームごとの点（描画と同じ求め方）・キーと取っ手・親の変形。
+#[test]
+fn 動きの道筋() {
+    let mut p = minimal();
+    let c = &mut p.compositions[0];
+    let mut l = c.layers[1].clone();
+    l.id = new_id(IdKind::Layer);
+    l.parent_id = None;
+    l.transform.position = Animatable {
+        keyframes: Some(vec![
+            pos_key(10, 0.0, 0.0, Some([0.0, 30.0]), None),
+            pos_key(20, 100.0, 0.0, None, Some([0.0, 30.0])),
+        ]),
+        ..Default::default()
+    };
+    c.layers.push(l.clone());
+    let path = mv_core::eval::motion_path(c, &l).unwrap().unwrap();
+    assert_eq!(path.first_frame, 10);
+    assert_eq!(path.points.len(), 11);
+    assert_eq!(path.points[0], [0.0, 0.0]);
+    assert_eq!(path.points[10], [100.0, 0.0]);
+    // 真ん中は曲がり（取っ手が下向き）＝描画と同じ値
+    let mid = mv_core::eval::vec_at::<2>(&l.transform.position, 15.0).unwrap();
+    assert_eq!(path.points[5], mid);
+    assert!(mid[1] > 10.0, "{mid:?}");
+    assert_eq!(path.keys.len(), 2);
+    assert_eq!(path.keys[0].at, [0.0, 0.0]);
+    assert_eq!(path.keys[0].out, Some([0.0, 30.0]));
+    assert_eq!(path.keys[0].inn, None, "長さ 0（無い）の取っ手は出さない");
+    assert_eq!(path.keys[1].inn, Some([100.0, 30.0]));
+    // 親（2 倍・(1000, 0) へ）＝道筋もキーも取っ手も写る
+    let mut parent = c.layers[1].clone();
+    parent.id = new_id(IdKind::Layer);
+    parent.layer_type = LayerType::Null;
+    parent.solid = None;
+    parent.parent_id = None;
+    parent.transform.anchor = Animatable::vector(&[0.0, 0.0]);
+    parent.transform.position = Animatable::vector(&[1000.0, 0.0]);
+    parent.transform.scale = Animatable::vector(&[2.0, 2.0]);
+    parent.transform.rotation = Animatable::number(0.0);
+    let mut child = l.clone();
+    child.parent_id = Some(parent.id.clone());
+    c.layers.push(parent);
+    let path = mv_core::eval::motion_path(c, &child).unwrap().unwrap();
+    assert_eq!(path.points[10], [1200.0, 0.0]);
+    assert_eq!(path.keys[0].out, Some([1000.0, 60.0]));
+    // 位置のキーが1つ以下なら道筋は無い
+    let mut still = l.clone();
+    still.transform.position = Animatable::vector(&[5.0, 5.0]);
+    assert_eq!(mv_core::eval::motion_path(c, &still).unwrap(), None);
+}

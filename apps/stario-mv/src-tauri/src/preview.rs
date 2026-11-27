@@ -494,12 +494,49 @@ fn bounds(
         .map_err(|e| e.to_string())?;
     let img = mv_render::present::fit(rect, comp.width, comp.height);
     let scale = f64::from(img.w) / f64::from(comp.width.max(1));
-    Ok(bounds_json(
-        &quads,
-        scale,
-        [f64::from(img.x), f64::from(img.y)],
-        frame,
-    ))
+    // 位置が動くレイヤーの道筋（MV-0016 決定1＝描画の核と同じ求め方）
+    let mut paths = Vec::new();
+    for q in &quads {
+        if let Some(l) = comp.layers.iter().find(|l| l.id == q.layer_id) {
+            if let Some(mp) = mv_core::eval::motion_path(comp, l).map_err(|e| format!("{e:?}"))? {
+                paths.push((q.layer_id.clone(), mp));
+            }
+        }
+    }
+    let mut v = bounds_json(&quads, scale, [f64::from(img.x), f64::from(img.y)], frame);
+    add_paths(&mut v, &paths, scale, [f64::from(img.x), f64::from(img.y)]);
+    Ok(v)
+}
+
+/// 枠の答えに、位置の道筋を窓の画素へ写して足す（`layers[].path`＝点・キーと取っ手・MV-0016）。
+pub fn add_paths(
+    v: &mut serde_json::Value,
+    paths: &[(String, mv_core::eval::MotionPath)],
+    scale: f64,
+    origin: [f64; 2],
+) {
+    let w = |p: [f64; 2]| [origin[0] + p[0] * scale, origin[1] + p[1] * scale];
+    let Some(layers) = v["layers"].as_array_mut() else {
+        return;
+    };
+    for l in layers {
+        let Some((_, mp)) = paths
+            .iter()
+            .find(|(id, _)| l["layerId"].as_str() == Some(id))
+        else {
+            continue;
+        };
+        l["path"] = serde_json::json!({
+            "firstFrame": mp.first_frame,
+            "points": mp.points.iter().map(|p| w(*p)).collect::<Vec<_>>(),
+            "keys": mp.keys.iter().map(|k| serde_json::json!({
+                "frame": k.frame,
+                "at": w(k.at),
+                "out": k.out.map(w),
+                "in": k.inn.map(w),
+            })).collect::<Vec<_>>(),
+        });
+    }
 }
 
 /// 枠（コンポジションの画素）を窓の画素へ写した答え。`scale`＝コンポジションの 1 画素が窓の何画素か。
@@ -560,5 +597,39 @@ mod tests {
             v["layers"][0]["parentLinear"],
             serde_json::json!([2.0, 0.0, 0.0, 2.0])
         );
+    }
+
+    #[test]
+    fn 道筋も窓の画素へ写して足す() {
+        let q = [mv_render::LayerQuad {
+            layer_id: "lyr_A".into(),
+            corners: [[0.0, 0.0]; 4],
+            parent_linear: [1.0, 0.0, 0.0, 1.0],
+        }];
+        let mut v = bounds_json(&q, 2.0, [100.0, 50.0], 7);
+        let mp = mv_core::eval::MotionPath {
+            first_frame: 3,
+            points: vec![[0.0, 0.0], [10.0, 5.0]],
+            keys: vec![mv_core::eval::PathKey {
+                frame: 3,
+                at: [0.0, 0.0],
+                out: Some([4.0, 0.0]),
+                inn: None,
+            }],
+        };
+        add_paths(
+            &mut v,
+            &[("lyr_A".into(), mp.clone()), ("lyr_Z".into(), mp)],
+            2.0,
+            [100.0, 50.0],
+        );
+        let p = &v["layers"][0]["path"];
+        assert_eq!(p["firstFrame"], 3);
+        assert_eq!(
+            p["points"],
+            serde_json::json!([[100.0, 50.0], [120.0, 60.0]])
+        );
+        assert_eq!(p["keys"][0]["out"], serde_json::json!([108.0, 50.0]));
+        assert_eq!(p["keys"][0]["in"], serde_json::Value::Null);
     }
 }

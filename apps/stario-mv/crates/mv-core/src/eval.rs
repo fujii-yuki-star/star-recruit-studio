@@ -303,6 +303,89 @@ pub fn world_matrix(comp: &Composition, layer: &Layer, frame: f64) -> Result<Aff
     Ok(m)
 }
 
+/// 位置の道筋のキー1つ（コンポジションの画素）。取っ手は長さが 0 でないときだけ（MV-0016 決定1）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathKey {
+    pub frame: i64,
+    pub at: [f64; 2],
+    /// `spatialOut` の先（キーから出る取っ手）。
+    pub out: Option<[f64; 2]>,
+    /// `spatialIn` の先（キーへ入る取っ手）。
+    pub inn: Option<[f64; 2]>,
+}
+
+/// 位置の道筋（MV-0016 決定1）＝最初のキーから最後のキーまでのフレームごとの点と、キーと取っ手（コンポジションの画素）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MotionPath {
+    pub first_frame: i64,
+    pub points: Vec<[f64; 2]>,
+    pub keys: Vec<PathKey>,
+}
+
+/// そのフレームの親の変形（親が無ければ単位）。位置は親の座標で書く＝これでコンポジションの画素へ写す。
+pub fn parent_matrix(comp: &Composition, layer: &Layer, frame: f64) -> Result<Affine, EvalError> {
+    match layer
+        .parent_id
+        .as_deref()
+        .and_then(|id| comp.layers.iter().find(|l| l.id == id))
+    {
+        Some(p) => world_matrix(comp, p, frame),
+        None => Ok(IDENTITY),
+    }
+}
+
+/// 位置の道筋（MV-0016）。位置のキーが2つ未満なら None。⚠️ 点は描画と同じ値の求め方（道のりで等速の曲がりも同じ）。
+pub fn motion_path(comp: &Composition, layer: &Layer) -> Result<Option<MotionPath>, EvalError> {
+    let Some(ks) = layer
+        .transform
+        .position
+        .keyframes
+        .as_ref()
+        .filter(|k| k.len() >= 2)
+    else {
+        return Ok(None);
+    };
+    let (first, last) = (ks[0].frame, ks[ks.len() - 1].frame);
+    let mut points = Vec::with_capacity((last - first + 1).max(0) as usize);
+    for f in first..=last {
+        let v = vec_at::<2>(&layer.transform.position, f as f64)?;
+        points.push(apply(parent_matrix(comp, layer, f as f64)?, v));
+    }
+    let mut keys = Vec::with_capacity(ks.len());
+    for k in ks {
+        let m = parent_matrix(comp, layer, k.frame as f64)?;
+        let v = components(&k.value);
+        let base = [
+            v.first().copied().unwrap_or(0.0),
+            v.get(1).copied().unwrap_or(0.0),
+        ];
+        let tip = |t: &Option<Vec<f64>>| {
+            t.as_ref()
+                .filter(|d| d.iter().take(2).any(|x| *x != 0.0))
+                .map(|d| {
+                    apply(
+                        m,
+                        [
+                            base[0] + d.first().copied().unwrap_or(0.0),
+                            base[1] + d.get(1).copied().unwrap_or(0.0),
+                        ],
+                    )
+                })
+        };
+        keys.push(PathKey {
+            frame: k.frame,
+            at: apply(m, base),
+            out: tip(&k.spatial_out),
+            inn: tip(&k.spatial_in),
+        });
+    }
+    Ok(Some(MotionPath {
+        first_frame: first,
+        points,
+        keys,
+    }))
+}
+
 /// そのフレームでレイヤーが見えるか（見せる設定・見える範囲）。⚠️ ソロは呼ぶ側（コンポジション全体を見て決める）。
 pub fn is_visible_at(l: &Layer, frame: i64) -> bool {
     l.enabled && frame >= l.in_frame && frame < l.out_frame
