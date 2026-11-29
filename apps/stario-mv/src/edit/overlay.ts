@@ -2,6 +2,7 @@
 // ⚠️ 枠そのものは Rust が描画の核で求める（`preview_bounds`＝窓の画素）。ここは**欄の座標へ写す・当たりを見る・動かす量を組み立てる**だけ。
 import { setValueOp } from "./props";
 import type { AnimValue, Layer, UpdateOp } from "./types";
+import type { PathPx } from "./motionPath";
 
 export type Point = [number, number];
 
@@ -16,6 +17,8 @@ export interface Bounds {
     corners: [Point, Point, Point, Point];
     /** 親の変形の向きと大きさ [a, b, c, d]（親が無ければ単位）＝掴んだ量を位置の差へ戻す（MV-0010 決定5）。 */
     parentLinear?: [number, number, number, number];
+    /** 位置の道筋（窓の画素・位置のキーが2つ以上のときだけ＝MV-0016）。 */
+    path?: PathPx;
   }[];
 }
 
