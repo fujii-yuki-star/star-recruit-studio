@@ -284,11 +284,12 @@ fn まだ描けない機能は知らせる() {
             }),
         ),
         (
-            "2.5D（奥行き・カメラ）",
+            "3D のレイヤーの描画モード（通常以外）",
             Box::new(|p| {
                 let l = text_layer(p);
                 l.three_d = Some(true);
                 l.transform.position = Animatable::vector(&[0.0, 0.0, 0.0]);
+                l.blend_mode = BlendMode::Multiply;
             }),
         ),
         (
@@ -323,7 +324,7 @@ fn まだ描けない機能は知らせる() {
             "{feature}: {}",
             issues[0].message
         );
-        assert!(issues[0].message.contains("γ0.1"), "{}", issues[0].message);
+        assert!(issues[0].message.contains("γ0.2"), "{}", issues[0].message);
     }
 }
 
@@ -597,4 +598,65 @@ fn 動きの道筋() {
         mv_core::eval::motion_path(c, &zero).unwrap().unwrap().keys[0].out,
         None
     );
+}
+
+/// 2.5D（MV-0018）＝3D のレイヤー・X/Y の回転・目標点のあるカメラは問題にしない。
+#[test]
+fn 立体とカメラは問題にしない_横縦の軸の回転は立体だけ() {
+    let mut doc: serde_json::Value = serde_json::from_str(MINIMAL).unwrap();
+    let solid = &mut doc["compositions"][0]["layers"][1];
+    solid["threeD"] = true.into();
+    solid["transform"]["position"] = serde_json::json!({ "value": [960, 540, 300] });
+    solid["transform"]["rotationX"] = serde_json::json!({ "value": 30 });
+    solid["transform"]["rotationY"] = serde_json::json!({ "keyframes": [
+        { "frame": 0, "value": 0, "interpolation": "linear" },
+        { "frame": 30, "value": 90, "interpolation": "linear" },
+    ]});
+    let mut cam = doc["compositions"][0]["layers"][1].clone();
+    cam["id"] = new_id(IdKind::Layer).into();
+    cam["name"] = "カメラ".into();
+    cam["type"] = "camera".into();
+    cam.as_object_mut().unwrap().remove("solid");
+    cam.as_object_mut().unwrap().remove("threeD");
+    cam["camera"] = serde_json::json!({ "zoom": { "value": 2666.7 }, "pointOfInterest": { "value": [960, 540, 0] } });
+    cam["transform"]["position"] = serde_json::json!({ "value": [960, 540, -2666.7] });
+    doc["compositions"][0]["layers"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, cam);
+    let p = parse_project(&doc.to_string()).expect("目標点つきのカメラは形として通る");
+    assert_eq!(codes(&p), vec![]);
+    // カメラの目標点・位置は 3 成分
+    let mut q = p.clone();
+    q.compositions[0].layers[0]
+        .camera
+        .as_mut()
+        .unwrap()
+        .point_of_interest = Some(Animatable::vector(&[1.0, 2.0]));
+    q.compositions[0].layers[0].transform.position = Animatable::vector(&[1.0, 2.0]);
+    assert_eq!(
+        codes(&q),
+        vec![IssueCode::ValueDimension, IssueCode::ValueDimension]
+    );
+    // 3D でないレイヤーの X/Y の回転は黙って無視しない（3D のレイヤー〔2 番目〕とカメラ〔先頭〕は問題にしない）
+    let mut q = p.clone();
+    for k in [0, 2] {
+        let l = &mut q.compositions[0].layers[k];
+        l.transform.rotation_x = Some(Animatable::number(10.0));
+        l.transform.rotation_y = Some(Animatable::number(10.0));
+    }
+    q.compositions[0].layers[1].transform.rotation_x = Some(Animatable::number(10.0));
+    let issues = validate(&q);
+    assert_eq!(
+        issues
+            .iter()
+            .map(|i| (i.code, i.path.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            IssueCode::NeedsThreeD,
+            "/compositions/0/layers/1/transform/rotationX".to_string()
+        )],
+        "{issues:?}"
+    );
+    assert!(issues[0].message.contains("threeD を true"));
 }

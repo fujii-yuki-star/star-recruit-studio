@@ -8,7 +8,10 @@ pub mod present;
 pub mod raster;
 pub mod text;
 
-use mv_core::eval::{invert, is_visible_at, mul, transform_at, Affine, EvalError, IDENTITY};
+use mv_core::eval::{
+    homography_of, invert3, is_visible_at, mul, transform_at, Affine, EvalError, Homography,
+    IDENTITY,
+};
 use mv_core::model::{
     AssetKind, AssetSource, BlendMode, Composition, LayerType, Project, WorkingColorSpace,
 };
@@ -139,8 +142,14 @@ impl Frame {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct LayerUniform {
-    m0: [f32; 4],
-    m1: [f32; 4],
+    /// コンポジションの画素 → 中身の画素の射影の行（MV-0018）。
+    h0: [f32; 4],
+    h1: [f32; 4],
+    h2: [f32; 4],
+    /// 中身の幅・高さ。
+    size: [f32; 4],
+    /// 奥行きの行（3D のまとまりだけ）。
+    drow: [f32; 4],
     opacity: f32,
     mode: u32,
     linear: u32,
@@ -152,6 +161,10 @@ struct LayerUniform {
 const ACCUMULATE: u32 = 100;
 
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// 3D のまとまりの奥行き（画素ごとのいちばん手前＝MV-0018 決定3）。
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// 奥行きの初め（どこよりも奥）。
+const FAR: f64 = 1.0e30;
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// 描く道具（GPU の準備・フォント・中身の画素の控え）。
@@ -161,6 +174,9 @@ pub struct Renderer {
     layout: wgpu::BindGroupLayout,
     layer_pipeline: wgpu::RenderPipeline,
     final_pipeline: wgpu::RenderPipeline,
+    /// 3D のまとまり（奥行きつき・MV-0018 決定3）。
+    group_layout: wgpu::BindGroupLayout,
+    group_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     /// 中身の画素の控え（同じ中身を毎コマ作り直さない）。鍵＝中身を決めるものの写し。
     cache: HashMap<String, Content>,
@@ -244,6 +260,77 @@ impl Renderer {
         };
         let layer_pipeline = pipeline("fs_layer", ACCUM_FORMAT);
         let final_pipeline = pipeline("fs_final", OUT_FORMAT);
+        // 3D のまとまり＝奥行きの絵（R32F・補間しない）を足して、色と奥行きの2つへ書く
+        let group_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("group"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let gpl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("group"),
+            bind_group_layouts: &[Some(&group_layout)],
+            immediate_size: 0,
+        });
+        let group_pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fs_group"),
+            layout: Some(&gpl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_full"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_group"),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: ACCUM_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: DEPTH_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -255,6 +342,8 @@ impl Renderer {
             layout,
             layer_pipeline,
             final_pipeline,
+            group_layout,
+            group_pipeline,
             sampler,
             cache: HashMap::new(),
             ffmpeg: None,
@@ -380,66 +469,328 @@ impl Renderer {
         drop(clear_pass);
         self.gpu.queue.submit(Some(enc.finish()));
 
-        // ⚠️ 先頭が最前面（MV-0001 決定6）＝描くのは末尾から
+        // ⚠️ 先頭が最前面（MV-0001 決定6）＝描くのは末尾から。続いた 3D のレイヤーはまとまりで描く（MV-0018 決定3）
+        let mut group: Vec<Item> = Vec::new();
         for layer in shown_layers(comp, frame).into_iter().rev() {
-            // 入れ子＝中を同じ描画の核で描き、作業の色空間の絵のまま重ねる（MV-0011 決定1）
-            let (tex, cw, ch, m, src_working) = if layer.layer_type == LayerType::Precomp {
-                match self.precomp_content(
-                    project,
-                    comp,
-                    layer,
-                    frame,
-                    project_dir,
-                    linear,
-                    depth,
-                )? {
-                    Some((tex, iw, ih, m)) => (tex, iw, ih, m, true),
-                    None => continue,
-                }
-            } else {
-                match self.layer_content(project, comp, layer, frame, project_dir)? {
-                    Some((content, m)) => (
-                        self.upload(&content),
-                        content.width,
-                        content.height,
-                        m,
-                        false,
-                    ),
-                    None => continue,
-                }
+            let Some(item) = self.item(project, comp, layer, frame, project_dir, linear, depth)?
+            else {
+                continue;
             };
-            // モーションブラー（MV-0013）＝1コマの中の時刻の変形で描いて平均する
-            match mv_core::eval::blur_times(comp, layer, frame as f64) {
-                Some(times) => self.composite_blurred(
-                    &tex,
-                    cw,
-                    ch,
-                    m,
-                    comp,
-                    layer,
-                    frame,
-                    &times,
-                    linear,
-                    src_working,
-                    &a,
-                    &b,
-                )?,
-                None => self.composite_texture(
-                    &tex,
-                    cw,
-                    ch,
-                    m,
-                    layer,
-                    frame,
-                    linear,
-                    src_working,
-                    &a,
-                    &b,
-                )?,
+            if layer.three_d == Some(true) {
+                group.push(item);
+                continue;
             }
+            if self.flush_group(comp, frame, linear, &mut group, &a, &b)? {
+                std::mem::swap(&mut a, &mut b);
+            }
+            self.composite_item(comp, &item, frame, linear, &a, &b)?;
+            std::mem::swap(&mut a, &mut b);
+        }
+        if self.flush_group(comp, frame, linear, &mut group, &a, &b)? {
             std::mem::swap(&mut a, &mut b);
         }
         Ok(a)
+    }
+
+    /// 1つのレイヤーの中身（GPU の絵・大きさ・中身の画素 → レイヤーの座標）。描くものが無ければ None。
+    #[allow(clippy::too_many_arguments)]
+    fn item<'a>(
+        &mut self,
+        project: &Project,
+        comp: &mv_core::model::Composition,
+        layer: &'a mv_core::model::Layer,
+        frame: i64,
+        project_dir: &Path,
+        linear: bool,
+        depth: u32,
+    ) -> Result<Option<Item<'a>>, RenderError> {
+        // 入れ子＝中を同じ描画の核で描き、作業の色空間の絵のまま重ねる（MV-0011 決定1）
+        if layer.layer_type == LayerType::Precomp {
+            return Ok(self
+                .precomp_content(project, comp, layer, frame, project_dir, linear, depth)?
+                .map(|(tex, cw, ch, local)| Item {
+                    layer,
+                    tex,
+                    cw,
+                    ch,
+                    local,
+                    src_working: true,
+                }));
+        }
+        Ok(self
+            .layer_content(project, comp, layer, frame, project_dir)?
+            .map(|(content, local)| Item {
+                layer,
+                tex: self.upload(&content),
+                cw: content.width,
+                ch: content.height,
+                local,
+                src_working: false,
+            }))
+    }
+
+    /// 2D のレイヤーを1枚重ねる（モーションブラーは 1コマの中の時刻で描いて平均＝MV-0013）。
+    fn composite_item(
+        &self,
+        comp: &mv_core::model::Composition,
+        it: &Item,
+        frame: i64,
+        linear: bool,
+        back: &wgpu::Texture,
+        out: &wgpu::Texture,
+    ) -> Result<(), RenderError> {
+        let layer = it.layer;
+        if let Some(times) = mv_core::eval::blur_times(comp, layer, frame as f64) {
+            if let Some(img) = self.blurred_image(comp, it, frame, &times, linear)? {
+                // 平均した絵を、描画モードで1回（不透明度は各時刻で掛けた）
+                return self.draw(
+                    &img,
+                    comp.width,
+                    comp.height,
+                    homography_of(IDENTITY),
+                    1.0,
+                    blend_id(layer.blend_mode),
+                    linear,
+                    true,
+                    &layer.name,
+                    frame,
+                    back,
+                    out,
+                );
+            }
+        }
+        let opacity = transform_at(&layer.transform, frame as f64)
+            .map_err(RenderError::eval)?
+            .opacity;
+        self.draw(
+            &it.tex,
+            it.cw,
+            it.ch,
+            mapping(comp, layer, frame as f64, it.local)?,
+            opacity,
+            blend_id(layer.blend_mode),
+            linear,
+            it.src_working,
+            &layer.name,
+            frame,
+            back,
+            out,
+        )
+    }
+
+    /// 続いた 3D のレイヤーのまとまりを描いて、下までの絵に重ねる（MV-0018 決定3）。描いたら true（`out` に書いた）。
+    /// カメラから遠い順に、画素ごとの奥行きで前後を決めて透明な地に重ね、まとまりの絵を通常の混ぜ方で1回重ねる。
+    fn flush_group(
+        &self,
+        comp: &mv_core::model::Composition,
+        frame: i64,
+        linear: bool,
+        group: &mut Vec<Item>,
+        back: &wgpu::Texture,
+        out: &wgpu::Texture,
+    ) -> Result<bool, RenderError> {
+        if group.is_empty() {
+            return Ok(false);
+        }
+        let (w, h) = (comp.width, comp.height);
+        let f = frame as f64;
+        // 遠い順（中身の中心の奥行き）
+        let mut items: Vec<(f64, Homography, &Item)> = Vec::new();
+        for it in group.iter() {
+            let hm = mapping(comp, it.layer, f, it.local)?;
+            let c = [f64::from(it.cw) / 2.0, f64::from(it.ch) / 2.0];
+            let z = hm[2][0] * c[0] + hm[2][1] * c[1] + hm[2][2];
+            items.push((z, hm, it));
+        }
+        items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut ga = self.accum_texture(w, h, "group-a");
+        let mut gb = self.accum_texture(w, h, "group-b");
+        let mut da = self.depth_texture(w, h);
+        let mut db = self.depth_texture(w, h);
+        for (_, hm, it) in items {
+            // 真横から見た平面など＝写らない
+            let Some(inv) = invert3(hm) else { continue };
+            let layer = it.layer;
+            let blurred = match mv_core::eval::blur_times(comp, layer, f) {
+                Some(times) => self.blurred_image(comp, it, frame, &times, linear)?,
+                None => None,
+            };
+            match blurred {
+                // 平均した絵（コンポジションの画素のまま）を、そのコマの奥行きで入れる
+                Some(img) => self.group_draw(
+                    &img,
+                    w,
+                    h,
+                    homography_of(IDENTITY),
+                    inv[2],
+                    1.0,
+                    linear,
+                    true,
+                    (&ga, &da),
+                    (&gb, &db),
+                ),
+                None => {
+                    let opacity = transform_at(&layer.transform, f)
+                        .map_err(RenderError::eval)?
+                        .opacity;
+                    self.group_draw(
+                        &it.tex,
+                        it.cw,
+                        it.ch,
+                        inv,
+                        inv[2],
+                        opacity,
+                        linear,
+                        it.src_working,
+                        (&ga, &da),
+                        (&gb, &db),
+                    )
+                }
+            }
+            std::mem::swap(&mut ga, &mut gb);
+            std::mem::swap(&mut da, &mut db);
+        }
+        group.clear();
+        // まとまりの絵（作業の色空間・乗算済み）を通常の混ぜ方で重ねる
+        self.draw(
+            &ga,
+            w,
+            h,
+            homography_of(IDENTITY),
+            1.0,
+            0,
+            linear,
+            true,
+            "3D",
+            frame,
+            back,
+            out,
+        )?;
+        Ok(true)
+    }
+
+    /// 奥行きの入れ物（最初は「どこよりも奥」）。
+    fn depth_texture(&self, w: u32, h: u32) -> wgpu::Texture {
+        let d = &self.gpu.device;
+        let t = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut enc = d.create_command_encoder(&Default::default());
+        let view = t.create_view(&Default::default());
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: FAR,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }));
+        self.gpu.queue.submit(Some(enc.finish()));
+        t
+    }
+
+    /// まとまりに1枚入れる（`inv`＝コンポジションの画素 → 中身の画素・`drow`＝奥行きの行）。
+    #[allow(clippy::too_many_arguments)]
+    fn group_draw(
+        &self,
+        content: &wgpu::Texture,
+        cw: u32,
+        ch: u32,
+        inv: Homography,
+        drow: [f64; 3],
+        opacity: f64,
+        linear: bool,
+        src_working: bool,
+        prev: (&wgpu::Texture, &wgpu::Texture),
+        next: (&wgpu::Texture, &wgpu::Texture),
+    ) {
+        let u = uniform(inv, cw, ch, drow, opacity, 0, linear, src_working);
+        let d = &self.gpu.device;
+        let ub = d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<LayerUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.gpu.queue.write_buffer(&ub, 0, bytemuck::bytes_of(&u));
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ub.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view(content)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view(prev.0)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&view(prev.1)),
+                },
+            ],
+        });
+        let (cv, dv) = (view(next.0), view(next.1));
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let attach = |v| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view: v,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[attach(&cv), attach(&dv)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.group_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.gpu.queue.submit(Some(enc.finish()));
     }
 
     /// 作業の色空間の絵を置く入れ物（コンポジションの大きさ・最初は透明＝wgpu は 0 で埋める）。
@@ -460,70 +811,29 @@ impl Renderer {
         })
     }
 
-    /// モーションブラー（MV-0013 決定2・決定3）：そのレイヤーだけを透明な地に各時刻の変形で描いて平均し、
-    /// 平均した絵（作業の色空間・乗算済み）に描画モードを1回だけ掛けて重ねる。動いていなければ1回で描く。
+    /// モーションブラー（MV-0013 決定2・決定3）：そのレイヤーだけを透明な地に各時刻の変形（3D はカメラも）で描いて平均した絵
+    /// （作業の色空間・乗算済み・コンポジションの画素）。動いていなければ None（呼ぶ側がそのコマの変形で1回描く）。
+    /// 2D は平均した絵に描画モードを1回掛けて重ね、3D はそのコマの奥行きでまとまりに入れる（MV-0018）。
     #[allow(clippy::too_many_arguments)]
-    fn composite_blurred(
+    fn blurred_image(
         &self,
-        tex: &wgpu::Texture,
-        cw: u32,
-        ch: u32,
-        m: Affine,
         comp: &mv_core::model::Composition,
-        layer: &mv_core::model::Layer,
+        it: &Item,
         frame: i64,
         times: &[f64],
         linear: bool,
-        src_working: bool,
-        back: &wgpu::Texture,
-        out: &wgpu::Texture,
-    ) -> Result<(), RenderError> {
-        let f = frame as f64;
-        let w0 = mv_core::eval::world_matrix(comp, layer, f).map_err(RenderError::eval)?;
-        // 中身の画素 → レイヤーの座標（そのコマの変形を外したもの）
-        let local = match invert(w0) {
-            Some(i) => mul(i, m),
-            None => {
-                return self.composite_texture(
-                    tex,
-                    cw,
-                    ch,
-                    m,
-                    layer,
-                    frame,
-                    linear,
-                    src_working,
-                    back,
-                    out,
-                )
-            }
-        };
+    ) -> Result<Option<wgpu::Texture>, RenderError> {
+        let layer = it.layer;
         let mut samples = Vec::with_capacity(times.len());
         for &t in times {
-            let wt = mv_core::eval::world_matrix(comp, layer, t).map_err(RenderError::eval)?;
             let op = transform_at(&layer.transform, t)
                 .map_err(RenderError::eval)?
                 .opacity;
-            samples.push((mul(wt, local), op));
+            samples.push((mapping(comp, layer, t, it.local)?, op));
         }
-        let op0 = samples[0].1;
-        if samples
-            .iter()
-            .all(|(mt, op)| *mt == samples[0].0 && *op == op0)
-        {
+        if samples.iter().all(|s| *s == samples[0]) {
             // 動いていない＝ぼかさない（そのコマの変形で1回）
-            return self.composite_texture(
-                tex,
-                cw,
-                ch,
-                m,
-                layer,
-                frame,
-                linear,
-                src_working,
-                back,
-                out,
-            );
+            return Ok(None);
         }
         let (w, h) = (comp.width, comp.height);
         let clear = self.accum_texture(w, h, "blur-clear");
@@ -531,21 +841,21 @@ impl Renderer {
         let mut acc = self.accum_texture(w, h, "blur-acc-a");
         let mut next = self.accum_texture(w, h, "blur-acc-b");
         let weight = 1.0 / samples.len() as f64;
-        for (mt, op) in &samples {
-            if invert(*mt).is_none() {
+        for (hm, op) in &samples {
+            if invert3(*hm).is_none() {
                 // その時刻は大きさが 0＝何も写らない（透明のまま平均に入る）
                 continue;
             }
             // そのレイヤーだけ（普通の重ね方・その時刻の不透明度）
             self.draw(
-                tex,
-                cw,
-                ch,
-                *mt,
+                &it.tex,
+                it.cw,
+                it.ch,
+                *hm,
                 *op,
                 0,
                 linear,
-                src_working,
+                it.src_working,
                 &layer.name,
                 frame,
                 &clear,
@@ -556,7 +866,7 @@ impl Renderer {
                 &single,
                 w,
                 h,
-                IDENTITY,
+                homography_of(IDENTITY),
                 weight,
                 ACCUMULATE,
                 linear,
@@ -568,21 +878,7 @@ impl Renderer {
             )?;
             std::mem::swap(&mut acc, &mut next);
         }
-        // 平均した絵を、描画モードで1回（不透明度は各時刻で掛けた）
-        self.draw(
-            &acc,
-            w,
-            h,
-            IDENTITY,
-            1.0,
-            blend_id(layer.blend_mode),
-            linear,
-            true,
-            &layer.name,
-            frame,
-            back,
-            out,
-        )
+        Ok(Some(acc))
     }
 
     /// 入れ子のレイヤーの中身（作業の色空間の絵・大きさ・中身の画素 → コンポジションの画素）。描くものが無ければ None。
@@ -621,8 +917,8 @@ impl Renderer {
             false,
             depth + 1,
         )?;
-        let world = mv_core::eval::world_matrix(comp, layer, f).map_err(RenderError::eval)?;
-        Ok(Some((tex, inner.width, inner.height, world)))
+        // 中の画素＝レイヤーの座標（変形は描くときに掛ける＝2D も 3D も同じ道）
+        Ok(Some((tex, inner.width, inner.height, IDENTITY)))
     }
 
     /// 見えているレイヤーの枠＝中身の四隅をコンポジションの画素で（MV-0008 決定6）。並びは先頭が最前面。
@@ -641,38 +937,30 @@ impl Renderer {
             .find(|c| c.id == composition_id)
             .ok_or_else(|| RenderError::CompositionNotFound(composition_id.into()))?;
         let mut out = Vec::new();
+        let f = frame as f64;
         for layer in shown_layers(comp, frame) {
             // ヌルは描かないが、選べる・掴めるように 100×100 の枠を返す（AE のヌルと同じ＝MV-0010 決定5）
-            if layer.layer_type == LayerType::Null {
-                let m = mv_core::eval::world_matrix(comp, layer, frame as f64)
-                    .map_err(RenderError::eval)?;
-                out.push(LayerQuad {
-                    layer_id: layer.id.clone(),
-                    corners: quad_of(m, NULL_SIZE, NULL_SIZE),
-                    parent_linear: parent_linear(comp, layer, frame)?,
-                });
+            let (w, h, local) = match layer.layer_type {
+                LayerType::Null => (NULL_SIZE, NULL_SIZE, IDENTITY),
+                LayerType::Camera => continue,
+                LayerType::Precomp => {
+                    let inner = nested_comp(project, layer)?;
+                    (inner.width, inner.height, IDENTITY)
+                }
+                _ => match self.layer_content(project, comp, layer, frame, project_dir)? {
+                    Some((content, local)) => (content.width, content.height, local),
+                    None => continue,
+                },
+            };
+            // カメラの後ろに出た隅があれば枠を出さない（掴めない）
+            let Some(corners) = quad_of_h(mapping(comp, layer, f, local)?, w, h) else {
                 continue;
-            }
-            if layer.layer_type == LayerType::Precomp {
-                let inner = nested_comp(project, layer)?;
-                let m = mv_core::eval::world_matrix(comp, layer, frame as f64)
-                    .map_err(RenderError::eval)?;
-                out.push(LayerQuad {
-                    layer_id: layer.id.clone(),
-                    corners: quad_of(m, inner.width, inner.height),
-                    parent_linear: parent_linear(comp, layer, frame)?,
-                });
-                continue;
-            }
-            if let Some((content, m)) =
-                self.layer_content(project, comp, layer, frame, project_dir)?
-            {
-                out.push(LayerQuad {
-                    layer_id: layer.id.clone(),
-                    corners: quad_of(m, content.width, content.height),
-                    parent_linear: parent_linear(comp, layer, frame)?,
-                });
-            }
+            };
+            out.push(LayerQuad {
+                layer_id: layer.id.clone(),
+                corners,
+                parent_linear: parent_linear(comp, layer, frame)?,
+            });
         }
         Ok(out)
     }
@@ -691,8 +979,6 @@ impl Renderer {
         if t.opacity <= 0.0 {
             return Ok(None);
         }
-        // 親の変形まで掛ける（MV-0010 決定5）。⚠️ 不透明度は自分のだけ（親のは引き継がない）
-        let world = mv_core::eval::world_matrix(comp, layer, f).map_err(RenderError::eval)?;
         // 拡大されても粗くならない細かさ（1〜8 倍）
         let k = t.scale[0]
             .abs()
@@ -756,7 +1042,7 @@ impl Renderer {
             }
             LayerType::Audio => return Ok(None),
             // ヌルは描かない（親にするための入れ物＝MV-0010 決定5）
-            LayerType::Null => return Ok(None),
+            LayerType::Null | LayerType::Camera => return Ok(None),
             LayerType::Video => {
                 // ⚠️ 映像のコマは控えに入れない（毎コマ変わる＝控えると記憶を食いつぶす）
                 let (kind, path) = asset_path(project, layer, project_dir)?;
@@ -828,7 +1114,7 @@ impl Renderer {
                     content.origin[0],
                     content.origin[1],
                 ];
-                return Ok(Some((content, mul(world, px_to_local))));
+                return Ok(Some((content, px_to_local)));
             }
             other => {
                 return Err(RenderError::NotYetSupported(format!(
@@ -862,7 +1148,7 @@ impl Renderer {
             content.origin[0],
             content.origin[1],
         ];
-        Ok(Some((content, mul(world, px_to_local))))
+        Ok(Some((content, px_to_local)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -906,48 +1192,14 @@ impl Renderer {
         tex
     }
 
-    /// 中身の絵（GPU）を、変換 `m` で重ねる。`src_working`＝中身が既に作業の色空間・乗算済み（入れ子＝MV-0011 決定1）。
-    #[allow(clippy::too_many_arguments)]
-    fn composite_texture(
-        &self,
-        tex: &wgpu::Texture,
-        cw: u32,
-        ch: u32,
-        m: Affine,
-        layer: &mv_core::model::Layer,
-        frame: i64,
-        linear: bool,
-        src_working: bool,
-        back: &wgpu::Texture,
-        out: &wgpu::Texture,
-    ) -> Result<(), RenderError> {
-        let opacity = transform_at(&layer.transform, frame as f64)
-            .map_err(RenderError::eval)?
-            .opacity;
-        self.draw(
-            tex,
-            cw,
-            ch,
-            m,
-            opacity,
-            blend_id(layer.blend_mode),
-            linear,
-            src_working,
-            &layer.name,
-            frame,
-            back,
-            out,
-        )
-    }
-
-    /// 中身の絵を、変換 `m`・不透明度・描画モード（[`blend_id`] か [`ACCUMULATE`]）で `back` に重ねて `out` へ。
+    /// 中身の絵を、射影 `m`（中身の画素 → コンポジションの画素）・不透明度・描画モード（[`blend_id`] か [`ACCUMULATE`]）で `back` に重ねて `out` へ。
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         tex: &wgpu::Texture,
         cw: u32,
         ch: u32,
-        m: Affine,
+        m: Homography,
         opacity: f64,
         mode: u32,
         linear: bool,
@@ -958,17 +1210,10 @@ impl Renderer {
         out: &wgpu::Texture,
     ) -> Result<(), RenderError> {
         // コンポジションの画素 → 中身の画素
-        let inv = invert(m).ok_or_else(|| {
+        let inv = invert3(m).ok_or_else(|| {
             RenderError::Eval(format!("「{name}」の大きさが 0 です（{frame} フレーム）"))
         })?;
-        let u = LayerUniform {
-            m0: [inv[0] as f32, inv[1] as f32, inv[2] as f32, inv[3] as f32],
-            m1: [inv[4] as f32, inv[5] as f32, cw as f32, ch as f32],
-            opacity: opacity as f32,
-            mode,
-            linear: linear as u32,
-            src_working: src_working as u32,
-        };
+        let u = uniform(inv, cw, ch, inv[2], opacity, mode, linear, src_working);
         self.pass(&self.layer_pipeline, &u, tex, back, out);
         Ok(())
     }
@@ -1080,14 +1325,16 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let u = LayerUniform {
-            m0: [0.0; 4],
-            m1: [0.0; 4],
-            opacity: 1.0,
-            mode: 0,
-            linear: linear as u32,
-            src_working: 0,
-        };
+        let u = uniform(
+            homography_of(IDENTITY),
+            0,
+            0,
+            [0.0; 3],
+            1.0,
+            0,
+            linear,
+            false,
+        );
         self.pass(&self.final_pipeline, &u, &dummy, accum, &out);
         Ok(out)
     }
@@ -1321,6 +1568,68 @@ pub fn shown_layers(comp: &mv_core::model::Composition, frame: i64) -> Vec<&mv_c
         .iter()
         .filter(|l| is_visible_at(l, frame) && (!any_solo || l.solo == Some(true)))
         .collect()
+}
+
+/// 描く1枚（レイヤー・GPU の中身・中身の画素 → レイヤーの座標）。
+struct Item<'a> {
+    layer: &'a mv_core::model::Layer,
+    tex: wgpu::Texture,
+    cw: u32,
+    ch: u32,
+    local: Affine,
+    /// 中身が既に作業の色空間・乗算済み（入れ子）。
+    src_working: bool,
+}
+
+/// 合成の値（射影の逆は行ごとに・奥行きの行）。
+#[allow(clippy::too_many_arguments)]
+fn uniform(
+    inv: Homography,
+    cw: u32,
+    ch: u32,
+    drow: [f64; 3],
+    opacity: f64,
+    mode: u32,
+    linear: bool,
+    src_working: bool,
+) -> LayerUniform {
+    let r = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32, 0.0];
+    LayerUniform {
+        h0: r(inv[0]),
+        h1: r(inv[1]),
+        h2: r(inv[2]),
+        size: [cw as f32, ch as f32, 0.0, 0.0],
+        drow: r(drow),
+        opacity: opacity as f32,
+        mode,
+        linear: linear as u32,
+        src_working: src_working as u32,
+    }
+}
+
+/// レイヤーの「中身の画素 → コンポジションの画素」（2D は親まで掛けたアフィン・3D はカメラの射影＝MV-0018 決定6）。
+/// ⚠️ 描く・ぼかす・枠を求めるで同じものを通す。
+pub fn mapping(
+    comp: &mv_core::model::Composition,
+    layer: &mv_core::model::Layer,
+    frame: f64,
+    local: Affine,
+) -> Result<Homography, RenderError> {
+    if layer.three_d == Some(true) {
+        let cam = mv_core::eval::camera_at(comp, frame).map_err(RenderError::eval)?;
+        let world = mv_core::eval::world_matrix4(comp, layer, frame).map_err(RenderError::eval)?;
+        return Ok(mv_core::eval::layer_homography(&cam, world, local));
+    }
+    // 親の変形まで掛ける（MV-0010 決定5）。⚠️ 不透明度は自分のだけ（親のは引き継がない）
+    let world = mv_core::eval::world_matrix(comp, layer, frame).map_err(RenderError::eval)?;
+    Ok(homography_of(mul(world, local)))
+}
+
+/// 中身（`w`×`h` 画素）の四隅を射影で写す。カメラの後ろの隅があれば None。
+pub fn quad_of_h(m: Homography, w: u32, h: u32) -> Option<[[f64; 2]; 4]> {
+    let (w, h) = (f64::from(w), f64::from(h));
+    let c = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]].map(|p| mv_core::eval::project(m, p));
+    Some([c[0]?, c[1]?, c[2]?, c[3]?])
 }
 
 /// 中身（`w`×`h` 画素）の四隅を、変換 `m`（中身の画素 → コンポジションの画素）で写す。

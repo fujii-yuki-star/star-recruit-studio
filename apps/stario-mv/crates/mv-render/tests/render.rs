@@ -408,11 +408,13 @@ fn 画像を読む() {
 #[test]
 fn まだ描けないレイヤーは知らせる() {
     let mut p = blank(WorkingColorSpace::Srgb);
-    // ⚠️ ヌルは γ0.2 で描けるようになった（MV-0010）＝まだ描けないカメラで確かめる
-    p.compositions[0].layers.push(base_layer(LayerType::Camera));
+    // ⚠️ ヌル（MV-0010）とカメラ（MV-0018）は γ0.2 で描けるようになった＝まだ描けない調整レイヤーで確かめる
+    p.compositions[0]
+        .layers
+        .push(base_layer(LayerType::Adjustment));
     match render(&p, 0) {
         Err(RenderError::NotYetSupported(m)) => {
-            assert!(m.contains("カメラのレイヤー"), "種類は日本語の名前で: {m}")
+            assert!(m.contains("調整のレイヤー"), "種類は日本語の名前で: {m}")
         }
         r => panic!("{:?}", r.map(|_| ())),
     }
@@ -993,4 +995,450 @@ fn 大きさが_0_になる時刻があっても描ける() {
     let f = render(&p, 1).expect("大きさ 0 の時刻があっても描ける");
     let c = f.pixel(100, 50);
     assert!(c[0] > 10 && c[0] < 250, "一部の時刻だけ写る: {c:?}");
+}
+
+// ── 2.5D（MV-0018）。コンポジションは 200×100＝既定のカメラの焦点距離は 200 × 1.3889 ≒ 277.78・中心 (100, 50) ──
+
+const ZOOM: f64 = 200.0 * 1.3889;
+
+fn red() -> Color {
+    [1.0, 0.0, 0.0, 1.0]
+}
+
+fn green() -> Color {
+    [0.0, 1.0, 0.0, 1.0]
+}
+
+/// 3D の単色（`w`×`h`・アンカーは真ん中・位置は `[x, y, z]`）。
+fn solid3(color: Color, w: u32, h: u32, pos: [f64; 3]) -> Layer {
+    let mut l = solid(color, w, h);
+    l.three_d = Some(true);
+    l.transform.anchor = Animatable::vector(&[f64::from(w) / 2.0, f64::from(h) / 2.0]);
+    l.transform.position = Animatable::vector(&pos);
+    l
+}
+
+fn differing(a: &Frame, b: &Frame, tol: u8) -> usize {
+    (0..a.height)
+        .flat_map(|y| (0..a.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| !near(a.pixel(x, y), b.pixel(x, y), tol))
+        .count()
+}
+
+#[test]
+fn 奥行き0の立体は既定のカメラで平面と同じ絵() {
+    let mut p2 = blank(WorkingColorSpace::Srgb);
+    let mut l = solid(red(), 40, 20);
+    l.transform.anchor = Animatable::vector(&[20.0, 10.0]);
+    l.transform.position = Animatable::vector(&[60.0, 30.0]);
+    l.transform.rotation = Animatable::number(20.0);
+    p2.compositions[0].layers.push(l.clone());
+    let mut p3 = blank(WorkingColorSpace::Srgb);
+    l.three_d = Some(true);
+    l.transform.position = Animatable::vector(&[60.0, 30.0, 0.0]);
+    p3.compositions[0].layers.push(l);
+    let (a, b) = (render(&p2, 0).unwrap(), render(&p3, 0).unwrap());
+    assert_eq!(differing(&a, &b, 2), 0);
+}
+
+#[test]
+fn 奥へ置くと小さく見える_手前へ置くと大きく見える() {
+    let mut p = blank(WorkingColorSpace::Srgb);
+    // カメラまでの距離が2倍＝半分の大きさ（100×50 → 50×25・真ん中は (100, 50)）
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 100, 50, [100.0, 50.0, ZOOM]));
+    let f = render(&p, 0).unwrap();
+    assert!(near(f.pixel(100, 50), [255, 0, 0, 255], 1));
+    assert!(
+        near(f.pixel(120, 60), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(120, 60)
+    );
+    assert!(
+        near(f.pixel(130, 50), [0, 0, 0, 255], 1),
+        "2D なら赤＝奥なので外: {:?}",
+        f.pixel(130, 50)
+    );
+    assert!(
+        near(f.pixel(100, 68), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 68)
+    );
+    // 手前（距離が半分）＝2倍（20×10 → 40×20）
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 20, 10, [100.0, 50.0, -ZOOM / 2.0]));
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(117, 58), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(117, 58)
+    );
+    assert!(
+        near(f.pixel(123, 50), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(123, 50)
+    );
+}
+
+#[test]
+fn 横と縦の軸の回転_真横から見た平面は写らず_縦の軸で遠近がつく() {
+    // X を 90° 倒す＝真横から見る＝何も写らない
+    let mut p = blank(WorkingColorSpace::Srgb);
+    let mut l = solid3(red(), 100, 50, [100.0, 50.0, 0.0]);
+    l.transform.rotation_x = Some(Animatable::number(90.0));
+    p.compositions[0].layers.push(l);
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(100, 50), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 50)
+    );
+    // Y を 60°＝右の辺が手前へ来て高く・左の辺は奥で低い
+    let mut p = blank(WorkingColorSpace::Srgb);
+    let mut l = solid3(red(), 100, 50, [100.0, 50.0, 0.0]);
+    l.transform.rotation_y = Some(Animatable::number(60.0));
+    p.compositions[0].layers.push(l);
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(125, 24), [255, 0, 0, 255], 1),
+        "右は手前で高い: {:?}",
+        f.pixel(125, 24)
+    );
+    assert!(
+        near(f.pixel(82, 24), [0, 0, 0, 255], 1),
+        "左は奥で低い: {:?}",
+        f.pixel(82, 24)
+    );
+    assert!(
+        near(f.pixel(82, 50), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(82, 50)
+    );
+    assert!(
+        near(f.pixel(140, 50), [0, 0, 0, 255], 1),
+        "幅は縮む: {:?}",
+        f.pixel(140, 50)
+    );
+}
+
+#[test]
+fn 空間で交わる2枚は交わったところで前後が入れ替わる() {
+    let mut p = blank(WorkingColorSpace::Srgb);
+    let mut a = solid3(red(), 100, 50, [100.0, 50.0, 0.0]);
+    a.transform.rotation_y = Some(Animatable::number(45.0));
+    let mut b = solid3(green(), 100, 50, [100.0, 50.0, 0.0]);
+    b.transform.rotation_y = Some(Animatable::number(-45.0));
+    // 重なりの順は赤が上。でも左半分は緑が手前
+    p.compositions[0].layers.push(a);
+    p.compositions[0].layers.push(b);
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(115, 50), [255, 0, 0, 255], 1),
+        "右は赤が手前: {:?}",
+        f.pixel(115, 50)
+    );
+    assert!(
+        near(f.pixel(85, 50), [0, 255, 0, 255], 1),
+        "左は緑が手前: {:?}",
+        f.pixel(85, 50)
+    );
+}
+
+#[test]
+fn 奥行きは重なりの順より先_平面のレイヤーがまとまりを分ける() {
+    // 重なりの順：赤（奥・上）→ 緑（手前・下）。続いた 3D＝奥行きで決まる＝緑が見える
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 60, 40, [100.0, 50.0, 100.0]));
+    p.compositions[0]
+        .layers
+        .push(solid3(green(), 60, 40, [100.0, 50.0, -50.0]));
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(100, 50), [0, 255, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 50)
+    );
+    // 間に 2D の青（小さい・端）を挟む＝まとまりが分かれ、重なりの順＝赤が上
+    let mut blue = solid([0.0, 0.0, 1.0, 1.0], 4, 4);
+    blue.transform.position = Animatable::vector(&[0.0, 0.0]);
+    p.compositions[0].layers.insert(1, blue);
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(100, 50), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 50)
+    );
+}
+
+#[test]
+fn カメラ_目標点を見る_無いときの既定と同じ_動かすと写る位置が変わる() {
+    let base = || {
+        let mut p = blank(WorkingColorSpace::Srgb);
+        p.compositions[0]
+            .layers
+            .push(solid3(red(), 40, 20, [60.0, 30.0, 0.0]));
+        p
+    };
+    let camera = |x: f64| {
+        let mut c = base_layer(LayerType::Camera);
+        c.transform.position = Animatable::vector(&[100.0 + x, 50.0, -ZOOM]);
+        c.camera = Some(CameraContent {
+            zoom: Animatable::number(ZOOM),
+            point_of_interest: Some(Animatable::vector(&[100.0 + x, 50.0, 0.0])),
+        });
+        c
+    };
+    let plain = render(&base(), 0).unwrap();
+    let mut p = base();
+    p.compositions[0].layers.insert(0, camera(0.0));
+    assert_eq!(
+        differing(&plain, &render(&p, 0).unwrap(), 2),
+        0,
+        "既定のカメラと同じ"
+    );
+    // カメラを右へ 30 ＝ 写るものは左へ 30
+    let mut p = base();
+    p.compositions[0].layers.insert(0, camera(30.0));
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(30, 30), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(30, 30)
+    );
+    assert!(
+        near(f.pixel(60, 30), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(60, 30)
+    );
+    // 目標点だけ右へ＝向きが変わる（真ん中は左へずれて写る）
+    let mut p = base();
+    let mut c = camera(0.0);
+    c.camera.as_mut().unwrap().point_of_interest = Some(Animatable::vector(&[130.0, 50.0, 0.0]));
+    p.compositions[0].layers.insert(0, c);
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(75, 30), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(75, 30)
+    );
+    // カメラの後ろのものは写らない（落ちない）
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 200, 100, [100.0, 50.0, -2.0 * ZOOM]));
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(100, 50), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 50)
+    );
+}
+
+#[test]
+fn 立体の親の奥行きは平面の子に効かない_立体の子には効く() {
+    let mut p = blank(WorkingColorSpace::Srgb);
+    let mut parent = base_layer(LayerType::Null);
+    parent.three_d = Some(true);
+    parent.transform.position = Animatable::vector(&[0.0, 0.0, ZOOM]);
+    let mut child = solid(red(), 100, 50);
+    child.transform.position = Animatable::vector(&[50.0, 25.0]);
+    child.parent_id = Some(parent.id.clone());
+    let pid = parent.id.clone();
+    p.compositions[0].layers.push(child);
+    p.compositions[0].layers.push(parent);
+    // 2D の子＝そのままの大きさ（50〜150）
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(60, 30), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(60, 30)
+    );
+    // 3D の子＝奥へ＝半分（75〜125）
+    let l = &mut p.compositions[0].layers[0];
+    l.three_d = Some(true);
+    l.transform.position = Animatable::vector(&[50.0, 25.0, 0.0]);
+    assert_eq!(l.parent_id.as_deref(), Some(pid.as_str()));
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(60, 30), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(60, 30)
+    );
+    assert!(
+        near(f.pixel(100, 50), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 50)
+    );
+}
+
+#[test]
+fn 立体の枠は描くときと同じに射影する() {
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 100, 50, [100.0, 50.0, ZOOM]));
+    let id = p.main_composition_id.clone();
+    let q = renderer().layer_quads(&p, &id, 0, Path::new(".")).unwrap();
+    let c = q[0].corners;
+    assert!(
+        (c[0][0] - 75.0).abs() < 1.0 && (c[0][1] - 37.5).abs() < 1.0,
+        "{c:?}"
+    );
+    assert!(
+        (c[2][0] - 125.0).abs() < 1.0 && (c[2][1] - 62.5).abs() < 1.0,
+        "{c:?}"
+    );
+    // カメラの後ろ＝枠を出さない
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 100, 50, [100.0, 50.0, -2.0 * ZOOM]));
+    let id2 = p.main_composition_id.clone();
+    assert!(renderer()
+        .layer_quads(&p, &id2, 0, Path::new("."))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn 立体のモーションブラーは奥行き0なら平面と同じ() {
+    for space in [WorkingColorSpace::Linear, WorkingColorSpace::Srgb] {
+        let a = render(&moving(space, true, true), 2).unwrap();
+        let mut p = moving(space, true, true);
+        p.compositions[0].layers[0].three_d = Some(true);
+        let b = render(&p, 2).unwrap();
+        assert_eq!(differing(&a, &b, 2), 0, "{space:?}");
+        // ぼけている（半透明の縁がある）
+        assert!(
+            b.pixel(65, 50)[0] > 20 && b.pixel(65, 50)[0] < 235,
+            "{:?}",
+            b.pixel(65, 50)
+        );
+    }
+}
+
+#[test]
+fn 横の軸の回転は正で上の辺が手前へ来る() {
+    let mut p = blank(WorkingColorSpace::Srgb);
+    let mut l = solid3(red(), 100, 60, [100.0, 50.0, 0.0]);
+    l.transform.rotation_x = Some(Animatable::number(50.0));
+    p.compositions[0].layers.push(l);
+    let f = render(&p, 0).unwrap();
+    // 上の辺は手前＝広い・下の辺は奥＝狭い
+    let row = |y: u32| (0..200).filter(|&x| f.pixel(x, y)[0] > 128).count();
+    let (top, bottom) = (row(33), row(66));
+    assert!(bottom > 0 && top > bottom + 10, "上 {top} 下 {bottom}");
+}
+
+#[test]
+fn カメラ_切ったカメラは使わない_目標点が無ければ中央_傾ける() {
+    let scene = || {
+        let mut p = blank(WorkingColorSpace::Srgb);
+        p.compositions[0]
+            .layers
+            .push(solid3(red(), 40, 20, [60.0, 30.0, 0.0]));
+        p
+    };
+    let plain = render(&scene(), 0).unwrap();
+    let cam = |x: f64, poi: Option<[f64; 3]>| {
+        let mut c = base_layer(LayerType::Camera);
+        c.transform.position = Animatable::vector(&[100.0 + x, 50.0, -ZOOM]);
+        c.camera = Some(CameraContent {
+            zoom: Animatable::number(ZOOM),
+            point_of_interest: poi.map(|v| Animatable::vector(&v)),
+        });
+        c
+    };
+    // 表示を切ったカメラ＝既定のカメラ
+    let mut p = scene();
+    let mut c = cam(60.0, Some([160.0, 50.0, 0.0]));
+    c.enabled = false;
+    p.compositions[0].layers.insert(0, c);
+    assert_eq!(differing(&plain, &render(&p, 0).unwrap(), 2), 0);
+    // 目標点を省く＝コンポジションの中央を見る（正面のカメラなら既定と同じ）
+    let mut p = scene();
+    p.compositions[0].layers.insert(0, cam(0.0, None));
+    assert_eq!(differing(&plain, &render(&p, 0).unwrap(), 2), 0);
+    // 目標点を省いて横へずらす＝中央へ向く＝真ん中（100, 50）は真ん中に写ったまま
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 10, 10, [100.0, 50.0, 0.0]));
+    p.compositions[0].layers.insert(0, cam(80.0, None));
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(100, 50), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 50)
+    );
+    // カメラを 90° 傾ける（Z）＝横長が縦長に写る
+    let mut p = blank(WorkingColorSpace::Srgb);
+    p.compositions[0]
+        .layers
+        .push(solid3(red(), 80, 10, [100.0, 50.0, 0.0]));
+    let mut c = cam(0.0, None);
+    c.transform.rotation = Animatable::number(90.0);
+    p.compositions[0].layers.insert(0, c);
+    let f = render(&p, 0).unwrap();
+    assert!(
+        near(f.pixel(100, 80), [255, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(100, 80)
+    );
+    assert!(
+        near(f.pixel(130, 50), [0, 0, 0, 255], 1),
+        "{:?}",
+        f.pixel(130, 50)
+    );
+}
+
+#[test]
+fn カメラの横と縦の軸の回転で向きが変わる() {
+    let scene = |rx: f64, ry: f64| {
+        let mut p = blank(WorkingColorSpace::Srgb);
+        p.compositions[0]
+            .layers
+            .push(solid3(red(), 10, 10, [100.0, 50.0, 0.0]));
+        let mut c = base_layer(LayerType::Camera);
+        c.transform.position = Animatable::vector(&[100.0, 50.0, -ZOOM]);
+        c.transform.rotation_x = Some(Animatable::number(rx));
+        c.transform.rotation_y = Some(Animatable::number(ry));
+        c.camera = Some(CameraContent {
+            zoom: Animatable::number(ZOOM),
+            point_of_interest: None,
+        });
+        p.compositions[0].layers.insert(0, c);
+        render(&p, 0).unwrap()
+    };
+    assert!(near(scene(0.0, 0.0).pixel(100, 50), [255, 0, 0, 255], 1));
+    // 5° 向きを変える＝真ん中のものは 277.78 × tan5° ≒ 24.3 画素ずれる
+    for (rx, ry) in [(5.0, 0.0), (-5.0, 0.0), (0.0, 5.0), (0.0, -5.0)] {
+        let f = scene(rx, ry);
+        assert!(
+            near(f.pixel(100, 50), [0, 0, 0, 255], 1),
+            "{rx} {ry}: {:?}",
+            f.pixel(100, 50)
+        );
+        // 写る位置のずれ（カメラを X で正に回す＝下へ・Y で正に回す＝左へ）
+        let (dx, dy) = (-ry / 5.0 * 24.3, rx / 5.0 * 24.3);
+        let hit = (0..200u32)
+            .flat_map(|x| (0..100u32).map(move |y| (x, y)))
+            .filter(|&(x, y)| f.pixel(x, y)[0] > 128)
+            .map(|(x, y)| (f64::from(x), f64::from(y)))
+            .collect::<Vec<_>>();
+        let n = hit.len() as f64;
+        assert!(n > 0.0, "{rx} {ry}: 写っていない");
+        let c = hit
+            .iter()
+            .fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+        assert!(
+            (c.0 - 100.0 - dx).abs() < 2.0 && (c.1 - 50.0 - dy).abs() < 2.0,
+            "{rx} {ry}: 中心 {c:?}"
+        );
+    }
 }
