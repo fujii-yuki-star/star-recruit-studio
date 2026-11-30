@@ -223,6 +223,7 @@ pub fn label_of(ops: &[Value], user: bool) -> String {
             "updateProject" => "動画を直す",
             "importAsset" => "素材を取り込む",
             "removeAsset" => "素材を外す",
+            "applyPreset" => "動きのプリセット",
             _ => "編集",
         };
         if !names.contains(&n) {

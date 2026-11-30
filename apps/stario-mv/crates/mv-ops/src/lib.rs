@@ -7,6 +7,7 @@
 pub mod history;
 pub mod import;
 pub mod mcp;
+pub mod preset;
 pub mod settings;
 pub mod tx;
 
@@ -72,6 +73,8 @@ pub const HANDLED: &[&str] = &[
     "redo",
     "createProject",
     "exportVideo",
+    "listPresets",
+    "savePreset",
 ];
 
 /// 操作が失敗した理由。`code` は AI が見分けるための短い名前。
@@ -189,6 +192,8 @@ impl Ops {
             "redo" => self.step(args, history::Step::Redo),
             "createProject" => self.create_project(args),
             "exportVideo" => self.export_video(args),
+            "listPresets" => list_presets(args),
+            "savePreset" => self.save_preset(args),
             _ => Err(OpError::new(
                 "notImplemented",
                 format!("操作「{name}」は一覧にあるのに中身がありません（すたりおMV の不具合）。"),
@@ -433,6 +438,20 @@ impl Ops {
             warnings.extend(plan.warnings);
             op[tx::RESOLVED_ASSET] = plan.asset;
         }
+        // 動きのプリセットの下ごしらえ（名前から中身を読む＝取引の中は純粋のまま・MV-0017 決定5）
+        let config = settings::config_dir();
+        for (i, op) in ops.iter_mut().enumerate() {
+            if op["op"] != "applyPreset" {
+                continue;
+            }
+            let entry = preset::find(&config, op["preset"].as_str().unwrap_or_default()).map_err(|m| {
+                OpError::new(
+                    "opFailed",
+                    format!("{i} 番目の操作（applyPreset）を当てられませんでした。何も変えていません：{m}"),
+                )
+            })?;
+            op[tx::RESOLVED_PRESET] = entry.preset;
+        }
         let mut after = before.clone();
         let created = tx::apply_ops_warn(&mut after, &ops, &mut warnings).map_err(|f| {
             let name = ops[f.index]["op"].as_str().unwrap_or("?").to_string();
@@ -574,6 +593,56 @@ impl Ops {
         })))
     }
 
+    /// 動きのプリセットを保存する（MV-0017 決定5）。動画は読むだけ（変えない）。
+    fn save_preset(&mut self, args: &Value) -> Result<Output, OpError> {
+        let dir = self.project_dir(args)?;
+        let (doc, _) = read_doc(&dir)?;
+        let id = args["layerId"].as_str().unwrap_or_default();
+        let (comp, layer) = doc["compositions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|c| {
+                let l = c["layers"]
+                    .as_array()?
+                    .iter()
+                    .find(|l| l["id"].as_str() == Some(id))?;
+                Some((c, l))
+            })
+            .ok_or_else(|| {
+                OpError::new(
+                    "notFound",
+                    format!("レイヤー {id} が見つかりません。inspect で ID を確かめてください。"),
+                )
+            })?;
+        let fps = comp["fps"]["num"].as_f64().unwrap_or(30.0)
+            / comp["fps"]["den"].as_f64().unwrap_or(1.0);
+        let paths: Vec<String> = args["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(String::from))
+            .collect();
+        let preset = preset::build(
+            layer,
+            fps,
+            &paths,
+            args["name"].as_str().unwrap_or_default(),
+            args.get("description").and_then(Value::as_str),
+            args.get("referenceFrame").and_then(Value::as_i64),
+        )
+        .map_err(|m| OpError::new("invalidArguments", m))?;
+        let overwrite = args.get("overwrite").and_then(Value::as_bool) == Some(true);
+        let path = preset::save(&settings::config_dir(), &preset, overwrite)
+            .map_err(|m| OpError::new("presetRejected", m))?;
+        Ok(Output::ok(json!({
+            "saved": path.display().to_string(),
+            "name": preset["name"],
+            "durationSec": preset::duration_sec(&preset),
+            "preset": preset,
+        })))
+    }
+
     fn create_project(&mut self, args: &Value) -> Result<Output, OpError> {
         let dir = PathBuf::from(args["dir"].as_str().unwrap_or_default());
         if !self.settings.is_allowed(&dir, &[]) {
@@ -656,6 +725,37 @@ impl Ops {
             "audioLayers": r.audio_layers,
         })))
     }
+}
+
+/// 動きのプリセットの一覧（MV-0017 決定5）。
+fn list_presets(args: &Value) -> Result<Output, OpError> {
+    let full = args.get("full").and_then(Value::as_bool) == Some(true);
+    let (all, broken) = preset::list(&settings::config_dir());
+    let presets: Vec<Value> = all
+        .iter()
+        .map(|e| {
+            let p = &e.preset;
+            let mut v = json!({
+                "name": p["name"],
+                "description": p.get("description").cloned().unwrap_or(Value::Null),
+                "builtin": e.builtin,
+                "durationSec": preset::duration_sec(p),
+                "properties": p["properties"].as_array().into_iter().flatten().map(|q| json!({
+                    "path": q["path"], "relative": q["relative"].as_bool() == Some(true),
+                    "kind": if q.get("expression").is_some() { "expression" } else { "keyframes" },
+                })).collect::<Vec<_>>(),
+            });
+            if full {
+                v["preset"] = p.clone();
+            }
+            v
+        })
+        .collect();
+    Ok(Output::ok(json!({
+        "presets": presets,
+        "broken": broken.iter().map(|(f, m)| json!({ "file": f.display().to_string(), "message": m })).collect::<Vec<_>>(),
+        "userFolder": preset::user_dir(&settings::config_dir()).display().to_string(),
+    })))
 }
 
 fn new_ids(args: &Value) -> Result<Output, OpError> {

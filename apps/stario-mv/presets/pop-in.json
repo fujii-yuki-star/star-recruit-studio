@@ -1,0 +1,68 @@
+{
+  "schemaVersion": "0.1.0",
+  "format": "stario-mv-preset",
+  "name": "ポップ",
+  "description": "小さな点から少し大きくはずんで現れる。",
+  "properties": [
+    {
+      "path": "/transform/scale",
+      "keyframes": [
+        {
+          "time": 0,
+          "value": [
+            0,
+            0
+          ],
+          "interpolation": "bezier",
+          "easeOut": [
+            0.33,
+            1
+          ]
+        },
+        {
+          "time": 0.25,
+          "value": [
+            1.1,
+            1.1
+          ],
+          "interpolation": "bezier",
+          "easeIn": [
+            0.68,
+            1
+          ],
+          "easeOut": [
+            0.33,
+            0
+          ]
+        },
+        {
+          "time": 0.4,
+          "value": [
+            1,
+            1
+          ],
+          "interpolation": "linear",
+          "easeIn": [
+            0.67,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "path": "/transform/opacity",
+      "keyframes": [
+        {
+          "time": 0,
+          "value": 0,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.15,
+          "value": 1,
+          "interpolation": "linear"
+        }
+      ]
+    }
+  ]
+}

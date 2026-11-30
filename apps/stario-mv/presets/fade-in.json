@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "0.1.0",
+  "format": "stario-mv-preset",
+  "name": "フェードイン",
+  "description": "0.5秒で透明から現れる。",
+  "properties": [
+    {
+      "path": "/transform/opacity",
+      "keyframes": [
+        {
+          "time": 0,
+          "value": 0,
+          "interpolation": "bezier",
+          "easeOut": [
+            0.33,
+            1
+          ]
+        },
+        {
+          "time": 0.5,
+          "value": 1,
+          "interpolation": "linear",
+          "easeIn": [
+            0.68,
+            1
+          ]
+        }
+      ]
+    }
+  ]
+}

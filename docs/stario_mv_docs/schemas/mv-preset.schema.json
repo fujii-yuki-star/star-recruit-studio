@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stario.local/schemas/mv-preset.schema.json",
+  "title": "すたりおMV 動きのプリセット",
+  "description": "1つのレイヤーの値ごとのキーフレームか式を、名前を付けて保存したもの（MV-0017）。同梱と利用者の置き場（設定の置き場の presets/）で同じ形。⚠️ キーの時刻は秒（いちばん早いキーが 0）＝当てる動画のコマへ丸める。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "format", "name", "properties"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "この schema の版（プロジェクトの形とは独立）。"
+    },
+    "format": { "const": "stario-mv-preset" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 80, "description": "一覧に出す名前（同梱と利用者を通して一意）。" },
+    "description": { "type": "string", "description": "どんな動きか（任意）。" },
+    "properties": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/PresetProperty" }
+    }
+  },
+  "$defs": {
+    "PresetProperty": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "description": "値1つ。キーフレームか式の**どちらか1つ**（プロジェクトの数値の形と同じ決まり）。",
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(/[A-Za-z0-9]+)+$",
+          "description": "レイヤーの中の値の道（JSON Pointer・例 /transform/position）。"
+        },
+        "relative": {
+          "type": "boolean",
+          "description": "true＝値は基準からの差（当てるレイヤーの今の時刻の値に足す）。位置と回転だけ（MV-0017 決定2）。"
+        },
+        "keyframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PresetKeyframe" }
+        },
+        "expression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["language", "source"],
+          "properties": {
+            "language": { "type": "string", "minLength": 1 },
+            "source": { "type": "string" }
+          }
+        }
+      },
+      "oneOf": [
+        { "required": ["keyframes"], "not": { "required": ["expression"] } },
+        { "required": ["expression"], "not": { "required": ["keyframes"] } }
+      ]
+    },
+    "PresetKeyframe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["time", "value", "interpolation"],
+      "description": "プロジェクトのキーフレームと同じ形で、frame の代わりに time（秒）。",
+      "properties": {
+        "time": { "type": "number", "minimum": 0 },
+        "value": {
+          "oneOf": [
+            { "type": "number" },
+            { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 4 }
+          ]
+        },
+        "interpolation": { "enum": ["hold", "linear", "bezier"] },
+        "easeOut": { "$ref": "#/$defs/EaseHandle" },
+        "easeIn": { "$ref": "#/$defs/EaseHandle" },
+        "spatialOut": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 3 },
+        "spatialIn": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 3 }
+      }
+    },
+    "EaseHandle": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [{ "type": "number", "minimum": 0, "maximum": 1 }, { "type": "number" }]
+    }
+  }
+}

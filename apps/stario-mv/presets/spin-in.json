@@ -1,0 +1,61 @@
+{
+  "schemaVersion": "0.1.0",
+  "format": "stario-mv-preset",
+  "name": "回って出る",
+  "description": "半回転しながら大きくなって現れる（回転は差で当てる）。",
+  "properties": [
+    {
+      "path": "/transform/rotation",
+      "relative": true,
+      "keyframes": [
+        {
+          "time": 0,
+          "value": -180,
+          "interpolation": "bezier",
+          "easeOut": [
+            0.33,
+            1
+          ]
+        },
+        {
+          "time": 0.6,
+          "value": 0,
+          "interpolation": "linear",
+          "easeIn": [
+            0.68,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "path": "/transform/scale",
+      "keyframes": [
+        {
+          "time": 0,
+          "value": [
+            0,
+            0
+          ],
+          "interpolation": "bezier",
+          "easeOut": [
+            0.33,
+            1
+          ]
+        },
+        {
+          "time": 0.6,
+          "value": [
+            1,
+            1
+          ],
+          "interpolation": "linear",
+          "easeIn": [
+            0.68,
+            1
+          ]
+        }
+      ]
+    }
+  ]
+}

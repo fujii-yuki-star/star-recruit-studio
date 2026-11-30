@@ -1,0 +1,60 @@
+{
+  "schemaVersion": "0.1.0",
+  "format": "stario-mv-preset",
+  "name": "しぼんで消える",
+  "description": "小さくなりながら消える。",
+  "properties": [
+    {
+      "path": "/transform/scale",
+      "keyframes": [
+        {
+          "time": 0,
+          "value": [
+            1,
+            1
+          ],
+          "interpolation": "bezier",
+          "easeOut": [
+            0.32,
+            0
+          ]
+        },
+        {
+          "time": 0.35,
+          "value": [
+            0,
+            0
+          ],
+          "interpolation": "linear",
+          "easeIn": [
+            0.67,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "path": "/transform/opacity",
+      "keyframes": [
+        {
+          "time": 0,
+          "value": 1,
+          "interpolation": "bezier",
+          "easeOut": [
+            0.32,
+            0
+          ]
+        },
+        {
+          "time": 0.35,
+          "value": 0,
+          "interpolation": "linear",
+          "easeIn": [
+            0.67,
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}
