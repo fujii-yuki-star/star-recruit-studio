@@ -229,6 +229,11 @@ pub struct TransformAt {
     pub rotation: f64,
     /// 0〜1（範囲の外は丸める）。
     pub opacity: f64,
+    /// 奥行き（位置の 3 つ目・+z が奥＝MV-0018 決定1）。2D のレイヤーでは使わない。
+    pub z: f64,
+    /// X・Y の回転（度＝MV-0018 決定1）。2D のレイヤーでは使わない。
+    pub rotation_x: f64,
+    pub rotation_y: f64,
 }
 
 impl TransformAt {
@@ -241,6 +246,300 @@ impl TransformAt {
         let t_pos = [1.0, 0.0, 0.0, 1.0, self.position[0], self.position[1]];
         mul(t_pos, mul(rot, mul(scale, t_anchor)))
     }
+
+    /// 3D の変形（MV-0018 決定1＝T(位置) · Rx · Ry · Rz · S · T(−アンカー)）。`flat`＝2D として（z と X/Y の回転を使わない）。
+    pub fn matrix4(&self, flat: bool) -> Mat4 {
+        let (z, rx, ry) = if flat {
+            (0.0, 0.0, 0.0)
+        } else {
+            (self.z, self.rotation_x, self.rotation_y)
+        };
+        let t_anchor = translate4(-self.anchor[0], -self.anchor[1], 0.0);
+        let scale = scale4(self.scale[0], self.scale[1], 1.0);
+        let t_pos = translate4(self.position[0], self.position[1], z);
+        let r = mul4(rot_x(rx), mul4(rot_y(ry), rot_z(self.rotation)));
+        mul4(t_pos, mul4(r, mul4(scale, t_anchor)))
+    }
+}
+
+/// 4×4 の変形（行が先＝`m[行][列]`・点は列ベクトル `[x, y, z, 1]`）。
+pub type Mat4 = [[f64; 4]; 4];
+
+pub const IDENTITY4: Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+pub fn mul4(a: Mat4, b: Mat4) -> Mat4 {
+    let mut m = [[0.0; 4]; 4];
+    for (i, row) in m.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    m
+}
+
+pub fn apply4(m: Mat4, p: [f64; 3]) -> [f64; 3] {
+    let v = [p[0], p[1], p[2], 1.0];
+    let r = |i: usize| (0..4).map(|k| m[i][k] * v[k]).sum::<f64>();
+    [r(0), r(1), r(2)]
+}
+
+fn translate4(x: f64, y: f64, z: f64) -> Mat4 {
+    let mut m = IDENTITY4;
+    m[0][3] = x;
+    m[1][3] = y;
+    m[2][3] = z;
+    m
+}
+
+fn scale4(x: f64, y: f64, z: f64) -> Mat4 {
+    let mut m = IDENTITY4;
+    m[0][0] = x;
+    m[1][1] = y;
+    m[2][2] = z;
+    m
+}
+
+/// Z の回転（2D の回転と同じ＝y が下なので時計回り）。
+fn rot_z(deg: f64) -> Mat4 {
+    let (s, c) = deg.to_radians().sin_cos();
+    [
+        [c, -s, 0.0, 0.0],
+        [s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// X の回転（正＝上の辺が手前へ来る・下の辺が奥へ＝Z・Y と同じ形の回転の式）。
+fn rot_x(deg: f64) -> Mat4 {
+    let (s, c) = deg.to_radians().sin_cos();
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, -s, 0.0],
+        [0.0, s, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Y の回転（正＝右の辺が手前へ来る）。
+fn rot_y(deg: f64) -> Mat4 {
+    let (s, c) = deg.to_radians().sin_cos();
+    [
+        [c, 0.0, s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [-s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// 2D のアフィンを 4×4 へ（z はそのまま）。
+pub fn lift(m: Affine) -> Mat4 {
+    [
+        [m[0], m[2], 0.0, m[4]],
+        [m[1], m[3], 0.0, m[5]],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// 3×3 の射影（行が先・`[x, y, w]` の w で割る）。中身の画素 → コンポジションの画素（遠近つき）。
+pub type Homography = [[f64; 3]; 3];
+
+/// 2D のアフィンを射影へ。
+pub fn homography_of(m: Affine) -> Homography {
+    [[m[0], m[2], m[4]], [m[1], m[3], m[5]], [0.0, 0.0, 1.0]]
+}
+
+/// 射影で写す（w が 0 以下＝カメラの後ろ＝None）。
+pub fn project(h: Homography, p: [f64; 2]) -> Option<[f64; 2]> {
+    let r = |i: usize| h[i][0] * p[0] + h[i][1] * p[1] + h[i][2];
+    let w = r(2);
+    (w > 1e-9).then(|| [r(0) / w, r(1) / w])
+}
+
+/// 3×3 の逆（行列式が 0 なら None）。
+pub fn invert3(m: Homography) -> Option<Homography> {
+    let c =
+        |r0: usize, c0: usize, r1: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
+    let det = m[0][0] * c(1, 1, 2, 2) - m[0][1] * c(1, 0, 2, 2) + m[0][2] * c(1, 0, 2, 1);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    Some([
+        [
+            c(1, 1, 2, 2) / det,
+            -c(0, 1, 2, 2) / det,
+            c(0, 1, 1, 2) / det,
+        ],
+        [
+            -c(1, 0, 2, 2) / det,
+            c(0, 0, 2, 2) / det,
+            -c(0, 0, 1, 2) / det,
+        ],
+        [
+            c(1, 0, 2, 1) / det,
+            -c(0, 0, 2, 1) / det,
+            c(0, 0, 1, 1) / det,
+        ],
+    ])
+}
+
+/// そのコマで使うカメラ（MV-0018 決定2）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraAt {
+    /// コンポジションの空間 → カメラの空間（x 右・y 下・z 前）。
+    pub view: Mat4,
+    pub zoom: f64,
+    /// 画面の中心（幅/2・高さ/2）。
+    pub center: [f64; 2],
+}
+
+/// 既定のカメラの焦点距離の比（AE の 50mm 相当＝幅 × 1.3889）。
+pub const DEFAULT_ZOOM_RATIO: f64 = 1.3889;
+
+/// そのコマで使うカメラ＝見えているカメラのうちいちばん手前・無ければ既定のカメラ（MV-0018 決定2）。
+pub fn camera_at(comp: &Composition, frame: f64) -> Result<CameraAt, EvalError> {
+    let (w, h) = (f64::from(comp.width), f64::from(comp.height));
+    let center = [w / 2.0, h / 2.0];
+    let cam = comp.layers.iter().find(|l| {
+        l.layer_type == crate::model::LayerType::Camera && is_visible_at(l, frame.floor() as i64)
+    });
+    let Some(cam) = cam else {
+        let zoom = w * DEFAULT_ZOOM_RATIO;
+        return Ok(CameraAt {
+            view: look_at(
+                [center[0], center[1], -zoom],
+                [center[0], center[1], 0.0],
+                IDENTITY4,
+            ),
+            zoom,
+            center,
+        });
+    };
+    let t = transform_at(&cam.transform, frame)?;
+    let parent = parent_matrix4(comp, cam, frame)?;
+    let eye = apply4(parent, [t.position[0], t.position[1], t.z]);
+    let poi = match cam
+        .camera
+        .as_ref()
+        .and_then(|c| c.point_of_interest.as_ref())
+    {
+        Some(a) => vec_at::<3>(a, frame)?,
+        None => [center[0], center[1], 0.0],
+    };
+    let target = apply4(parent, poi);
+    let zoom = cam
+        .camera
+        .as_ref()
+        .map(|c| number_at(&c.zoom, frame))
+        .transpose()?
+        .unwrap_or(w * DEFAULT_ZOOM_RATIO);
+    // 目標点を見た向きのあとに、カメラ自身の回転（X・Y・Z）を足す
+    let extra = mul4(
+        rot_x(t.rotation_x),
+        mul4(rot_y(t.rotation_y), rot_z(t.rotation)),
+    );
+    Ok(CameraAt {
+        view: look_at(eye, target, extra),
+        zoom,
+        center,
+    })
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    (l >= 1e-12).then(|| [a[0] / l, a[1] / l, a[2] / l])
+}
+
+/// `eye` から `target` を見るカメラの「空間 → カメラ」（`extra`＝見た向きのあとに足す回転）。
+fn look_at(eye: [f64; 3], target: [f64; 3], extra: Mat4) -> Mat4 {
+    let f = norm3(sub3(target, eye)).unwrap_or([0.0, 0.0, 1.0]);
+    // 右＝下 × 前（真下・真上を見るときは x のまま）
+    let r = norm3(cross3([0.0, 1.0, 0.0], f)).unwrap_or([1.0, 0.0, 0.0]);
+    let d = cross3(f, r);
+    // カメラの姿勢（列＝右・下・前）× 足す回転＝カメラの空間の軸。その逆（転置）で写す
+    let basis: Mat4 = [
+        [r[0], d[0], f[0], 0.0],
+        [r[1], d[1], f[1], 0.0],
+        [r[2], d[2], f[2], 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rot = mul4(basis, extra);
+    let mut inv = IDENTITY4;
+    for (i, row) in inv.iter_mut().enumerate().take(3) {
+        for (j, v) in row.iter_mut().enumerate().take(3) {
+            *v = rot[j][i];
+        }
+    }
+    mul4(inv, translate4(-eye[0], -eye[1], -eye[2]))
+}
+
+/// 3D の空間での「レイヤーの座標 → コンポジションの空間」（親まで・MV-0018 決定4）。
+/// 3D でない親は z = 0 の平面として掛ける。⚠️ 2D のレイヤーは [`world_matrix`] を使う（奥行きと X/Y の回転は効かない）。
+pub fn world_matrix4(comp: &Composition, layer: &Layer, frame: f64) -> Result<Mat4, EvalError> {
+    let mut m = transform_at(&layer.transform, frame)?.matrix4(layer.three_d != Some(true));
+    let mut cur = layer.parent_id.as_deref();
+    for _ in 0..comp.layers.len() {
+        let Some(p) = cur.and_then(|id| comp.layers.iter().find(|l| l.id == id)) else {
+            break;
+        };
+        m = mul4(
+            transform_at(&p.transform, frame)?.matrix4(p.three_d != Some(true)),
+            m,
+        );
+        cur = p.parent_id.as_deref();
+    }
+    Ok(m)
+}
+
+/// 親の 3D の変形（親が無ければ単位）。
+pub fn parent_matrix4(comp: &Composition, layer: &Layer, frame: f64) -> Result<Mat4, EvalError> {
+    match layer
+        .parent_id
+        .as_deref()
+        .and_then(|id| comp.layers.iter().find(|l| l.id == id))
+    {
+        Some(p) => world_matrix4(comp, p, frame),
+        None => Ok(IDENTITY4),
+    }
+}
+
+/// 3D のレイヤーの「中身の画素 → コンポジションの画素」の射影（MV-0018 決定6）。`px_to_local`＝中身の画素 → レイヤーの座標。
+/// w（3 行目）＝カメラからの奥行き（正が前）。
+pub fn layer_homography(cam: &CameraAt, world: Mat4, px_to_local: Affine) -> Homography {
+    let c = mul4(cam.view, mul4(world, lift(px_to_local)));
+    // 中身は z = 0 の平面＝列 0・1・3 だけ使う
+    let col = |r: usize| [c[r][0], c[r][1], c[r][3]];
+    let (x, y, z) = (col(0), col(1), col(2));
+    let row = |a: [f64; 3], k: f64, cc: f64| {
+        [
+            k * a[0] + cc * z[0],
+            k * a[1] + cc * z[1],
+            k * a[2] + cc * z[2],
+        ]
+    };
+    [
+        row(x, cam.zoom, cam.center[0]),
+        row(y, cam.zoom, cam.center[1]),
+        z,
+    ]
 }
 
 pub fn transform_at(t: &Transform, frame: f64) -> Result<TransformAt, EvalError> {
@@ -250,6 +549,19 @@ pub fn transform_at(t: &Transform, frame: f64) -> Result<TransformAt, EvalError>
         scale: vec_at::<2>(&t.scale, frame)?,
         rotation: number_at(&t.rotation, frame)?,
         opacity: number_at(&t.opacity, frame)?.clamp(0.0, 1.0),
+        z: vec_at::<3>(&t.position, frame)?[2],
+        rotation_x: t
+            .rotation_x
+            .as_ref()
+            .map(|a| number_at(a, frame))
+            .transpose()?
+            .unwrap_or(0.0),
+        rotation_y: t
+            .rotation_y
+            .as_ref()
+            .map(|a| number_at(a, frame))
+            .transpose()?
+            .unwrap_or(0.0),
     })
 }
 
@@ -572,6 +884,9 @@ mod tests {
             scale: [2.0, 1.0],
             rotation: 90.0,
             opacity: 1.0,
+            z: 0.0,
+            rotation_x: 0.0,
+            rotation_y: 0.0,
         };
         let m = t.matrix();
         // アンカーの点は位置へ

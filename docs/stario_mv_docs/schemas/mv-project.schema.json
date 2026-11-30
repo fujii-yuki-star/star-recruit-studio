@@ -601,6 +601,10 @@
             "zoom": {
               "$ref": "#/$defs/AnimNumber",
               "description": "焦点距離に当たる値（ピクセル）。γ0.2 から。"
+            },
+            "pointOfInterest": {
+              "$ref": "#/$defs/AnimPosition",
+              "description": "目標点（2ノードのカメラ＝位置からここを見る・3 成分・親の座標）。省けばコンポジションの中央（z は 0）。MV-0018 決定2・schema 0.3.0 から。"
             }
           }
         }

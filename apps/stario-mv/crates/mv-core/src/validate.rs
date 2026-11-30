@@ -8,7 +8,7 @@ use crate::model::*;
 use std::collections::{HashMap, HashSet};
 
 /// この芯が描ける版（まだ使えない機能の知らせに出す）。
-pub const SUPPORTED_RELEASE: &str = "γ0.1";
+pub const SUPPORTED_RELEASE: &str = "γ0.2";
 
 /// 見つかった問題の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub enum IssueCode {
     PathShape,
     /// 入れ物はあるが、この版ではまだ描けない（MV-0001 決定8）。
     NotYetSupported,
+    /// 3D のレイヤーでしか効かない値を、3D でないレイヤーに書いた（黙って無視しない＝MV-0018）。
+    NeedsThreeD,
 }
 
 /// 見つかった問題1つ。`path` は JSON Pointer（どこを直せばよいか）。
@@ -37,7 +39,6 @@ pub struct Issue {
 
 /// まだ使えない機能と、使えるようになる版（ADR-0074 決定6 の表から）。⚠️ **1か所に置く**。
 const NOT_YET: &[(&str, &str)] = &[
-    ("2.5D（奥行き・カメラ）", "γ0.2"),
     ("つなぎ", "γ0.3"),
     ("音量のキーフレーム", "γ0.3"),
     ("縦書き", "γ0.4"),
@@ -262,26 +263,36 @@ impl Checker {
         }
 
         // まだ描けない種類・機能
-        match l.layer_type {
-            LayerType::Camera => self.push(
-                IssueCode::NotYetSupported,
-                format!("{lpath}/type"),
-                not_yet("2.5D（奥行き・カメラ）"),
-            ),
-            LayerType::Adjustment => self.push(
+        if l.layer_type == LayerType::Adjustment {
+            self.push(
                 IssueCode::NotYetSupported,
                 format!("{lpath}/type"),
                 not_yet("調整レイヤー"),
-            ),
-            _ => {}
+            );
         }
         let three_d = l.three_d == Some(true);
-        if three_d || l.transform.rotation_x.is_some() || l.transform.rotation_y.is_some() {
+        // 3D のレイヤーは「通常」だけ（交わりの前後を画素ごとに決めるため＝MV-0018 決定3）
+        if three_d && l.blend_mode != crate::model::BlendMode::Normal {
             self.push(
                 IssueCode::NotYetSupported,
-                format!("{lpath}/threeD"),
-                not_yet("2.5D（奥行き・カメラ）"),
+                format!("{lpath}/blendMode"),
+                not_yet("3D のレイヤーの描画モード（通常以外）"),
             );
+        }
+        // X・Y の回転は 3D のレイヤーだけで効く（カメラは別＝向きの回転）
+        if !three_d && l.layer_type != LayerType::Camera {
+            for (k, a) in [
+                ("rotationX", &l.transform.rotation_x),
+                ("rotationY", &l.transform.rotation_y),
+            ] {
+                if a.is_some() {
+                    self.push(
+                        IssueCode::NeedsThreeD,
+                        format!("{lpath}/transform/{k}"),
+                        format!("「{}」の {k} は 3D のレイヤーでしか効きません。threeD を true にするか、{k} を外してください。", l.name),
+                    );
+                }
+            }
         }
         if !l.effects.is_empty() {
             self.push(
@@ -329,7 +340,12 @@ impl Checker {
         self.check_anim(
             &t.position,
             &format!("{tp}/position"),
-            if three_d { &[3] } else { &[2] },
+            // カメラは奥行きのある空間に置く＝位置は 3 成分（MV-0018 決定2）
+            if three_d || l.layer_type == LayerType::Camera {
+                &[3]
+            } else {
+                &[2]
+            },
         );
         self.check_anim(&t.scale, &format!("{tp}/scale"), &[2]);
         self.check_anim(&t.rotation, &format!("{tp}/rotation"), &[1]);
@@ -356,6 +372,9 @@ impl Checker {
         }
         if let Some(c) = &l.camera {
             self.check_anim(&c.zoom, &format!("{lpath}/camera/zoom"), &[1]);
+            if let Some(poi) = &c.point_of_interest {
+                self.check_anim(poi, &format!("{lpath}/camera/pointOfInterest"), &[3]);
+            }
         }
         if let Some(s) = &l.shape {
             if let Some(a) = &s.size {

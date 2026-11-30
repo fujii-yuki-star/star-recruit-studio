@@ -3,10 +3,14 @@
 // 下までの絵は「乗算済み・作業の色空間」の RGBA16F。
 
 struct LayerU {
-  // コンポジションの画素の座標 → 中身の画素の座標（x' = m0.x*x + m0.z*y + m1.x, y' = m0.y*x + m0.w*y + m1.y）
-  m0: vec4<f32>,
-  // m1.zw＝中身の幅・高さ（画素）
-  m1: vec4<f32>,
+  // コンポジションの画素の座標 → 中身の画素の座標の射影（行 h0・h1・h2＝(x, y, 1) に掛けて w で割る・MV-0018）
+  h0: vec4<f32>,
+  h1: vec4<f32>,
+  h2: vec4<f32>,
+  // xy＝中身の幅・高さ（画素）
+  size: vec4<f32>,
+  // 奥行きの行（3D のまとまり＝カメラからの奥行き z = 1 / dot(drow.xyz, (x, y, 1))）
+  drow: vec4<f32>,
   opacity: f32,
   mode: u32,
   linear: u32,
@@ -18,6 +22,8 @@ struct LayerU {
 @group(0) @binding(1) var content: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var backdrop: texture_2d<f32>;
+// 3D のまとまりの奥行き（R32F・画素ごとにいちばん手前の奥行き）＝fs_group だけ
+@group(0) @binding(4) var depthbuf: texture_2d<f32>;
 
 struct VOut { @builtin(position) pos: vec4<f32> };
 
@@ -101,6 +107,25 @@ fn blend(cb: vec3<f32>, cs: vec3<f32>, mode: u32) -> vec3<f32> {
   }
 }
 
+// その画素のレイヤーの色（作業の色空間・乗算していない rgb と、不透明度を掛けた a）。カメラの後ろ・中身の外は透明
+fn layer_src(p: vec2<f32>) -> vec4<f32> {
+  let hp = vec3(p, 1.0);
+  let q = vec3(dot(u.h0.xyz, hp), dot(u.h1.xyz, hp), dot(u.h2.xyz, hp));
+  var src = vec4(0.0);
+  if (q.z > 0.0) {
+    let tp = q.xy / q.z;
+    let size = u.size.xy;
+    if (tp.x >= 0.0 && tp.y >= 0.0 && tp.x <= size.x && tp.y <= size.y) {
+      src = textureSampleLevel(content, samp, tp / size, 0.0);
+    }
+  }
+  // 中身（乗算済み・sRGB）→ 作業の色空間へ
+  var cs = vec3(0.0);
+  if (src.a > 0.0) { cs = src.rgb / src.a; }
+  if (u.linear == 1u && u.src_working == 0u) { cs = srgb_to_linear(cs); }
+  return vec4(cs, src.a * u.opacity);
+}
+
 @fragment
 fn fs_layer(i: VOut) -> @location(0) vec4<f32> {
   let p = i.pos.xy;
@@ -109,17 +134,9 @@ fn fs_layer(i: VOut) -> @location(0) vec4<f32> {
   if (u.mode == 100u) {
     return back + textureLoad(content, vec2<i32>(p), 0) * u.opacity;
   }
-  let tp = vec2(u.m0.x * p.x + u.m0.z * p.y + u.m1.x, u.m0.y * p.x + u.m0.w * p.y + u.m1.y);
-  let size = u.m1.zw;
-  var src = vec4(0.0);
-  if (tp.x >= 0.0 && tp.y >= 0.0 && tp.x <= size.x && tp.y <= size.y) {
-    src = textureSampleLevel(content, samp, tp / size, 0.0);
-  }
-  // 中身（乗算済み・sRGB）→ 作業の色空間の乗算済みへ
-  var as_ = src.a * u.opacity;
-  var cs = vec3(0.0);
-  if (src.a > 0.0) { cs = src.rgb / src.a; }
-  if (u.linear == 1u && u.src_working == 0u) { cs = srgb_to_linear(cs); }
+  let s = layer_src(p);
+  let cs = s.rgb;
+  let as_ = s.a;
   let ab = back.a;
   var cb = vec3(0.0);
   if (ab > 0.0) { cb = back.rgb / ab; }
@@ -127,6 +144,35 @@ fn fs_layer(i: VOut) -> @location(0) vec4<f32> {
   let co = as_ * mixed + ab * cb * (1.0 - as_);
   let ao = as_ + ab * (1.0 - as_);
   return vec4(co, ao);
+}
+
+// 3D のまとまり（MV-0018 決定3）：透明な地に、画素ごとの奥行きで前後を決めて重ねる（手前なら上に・奥なら下に・通常の混ぜ方）。
+// backdrop＝まとまりのここまでの絵（乗算済み）・depthbuf＝ここまでのいちばん手前の奥行き。
+struct GOut {
+  @location(0) color: vec4<f32>,
+  @location(1) depth: vec4<f32>,
+};
+
+@fragment
+fn fs_group(i: VOut) -> GOut {
+  let p = i.pos.xy;
+  let g = textureLoad(backdrop, vec2<i32>(p), 0);
+  let dprev = textureLoad(depthbuf, vec2<i32>(p), 0).r;
+  var o: GOut;
+  o.color = g;
+  o.depth = vec4(dprev, 0.0, 0.0, 0.0);
+  let dw = dot(u.drow.xyz, vec3(p, 1.0));
+  let s = layer_src(p);
+  if (dw <= 0.0 || s.a <= 0.0) { return o; }
+  let z = 1.0 / dw;
+  let src = vec4(s.rgb * s.a, s.a);
+  if (z <= dprev) {
+    o.color = src + (1.0 - s.a) * g;
+    o.depth = vec4(z, 0.0, 0.0, 0.0);
+  } else {
+    o.color = g + (1.0 - g.a) * src;
+  }
+  return o;
 }
 
 // 仕上げ：作業の色空間の乗算済み → 乗算していない sRGB の RGBA8（backdrop＝合成し終えた絵）

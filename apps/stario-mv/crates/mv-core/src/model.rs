@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 /// この形式であることの目印。
 pub const FORMAT: &str = "stario-mv-project";
 /// この型が対応する schema の版。
-pub const SCHEMA_VERSION: &str = "0.2.0";
+pub const SCHEMA_VERSION: &str = "0.3.0";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -271,6 +271,9 @@ pub struct SolidContent {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CameraContent {
     pub zoom: Animatable,
+    /// 目標点（2ノードのカメラ＝MV-0018 決定2）。無ければコンポジションの中央（z は 0）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_of_interest: Option<Animatable>,
 }
 
 /// 変形（単位はピクセル・倍率・度・0〜1＝MV-0001 決定4）。
