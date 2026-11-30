@@ -329,7 +329,8 @@ fn まだ描けない機能は知らせる() {
 }
 
 #[test]
-fn 音量のキーフレームはまだ書き出せないと知らせる() {
+fn 音量のキーフレームは通る() {
+    // MV-0022 決定1＝書き出しとプレビューの音で鳴る（γ0.3 までは「まだ」と止めていた）
     let mut p = minimal();
     let asset_id = new_id(IdKind::Asset);
     p.assets.push(Asset {
@@ -367,12 +368,19 @@ fn 音量のキーフレームはまだ書き出せないと知らせる() {
         },
         muted: false,
     });
-    let issues = validate(&p);
-    assert_eq!(
-        issues.iter().map(|i| i.code).collect::<Vec<_>>(),
-        vec![IssueCode::NotYetSupported]
-    );
-    assert!(issues[0].message.contains("音量のキーフレーム"));
+    assert_eq!(codes(&p), vec![], "音量のキーフレームも通る");
+    // 音量は1つの値（2 つの値のキーは断る）
+    solid_layer(&mut p).audio = Some(LayerAudio {
+        volume_db: Animatable {
+            keyframes: Some(vec![Keyframe {
+                value: AnimValue::Vector(vec![0.0, 1.0]),
+                ..k(0, 0.0)
+            }]),
+            ..Default::default()
+        },
+        muted: false,
+    });
+    assert!(!codes(&p).is_empty(), "音量の値の数が違えば知らせる");
 }
 
 /// MV-0010 決定5：親の親まで変形を掛ける（子 → 親 → 親の親）。親の不透明度は掛けない。

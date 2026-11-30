@@ -228,6 +228,8 @@ pub fn label_of(ops: &[Value], user: bool) -> String {
             "updateMarker" => "マーカーを直す",
             "removeMarkers" => "マーカーを消す",
             "beatsToMarkers" => "拍をマーカーに",
+            "fadeAudio" => "音のフェード",
+            "normalizeLoudness" => "音の大きさをそろえる",
             _ => "編集",
         };
         if !names.contains(&n) {

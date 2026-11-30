@@ -40,7 +40,6 @@ pub struct Issue {
 /// まだ使えない機能と、使えるようになる版（ADR-0074 決定6 の表から）。⚠️ **1か所に置く**。
 const NOT_YET: &[(&str, &str)] = &[
     ("つなぎ", "γ0.3"),
-    ("音量のキーフレーム", "γ0.3"),
     ("縦書き", "γ0.4"),
     ("文字の縁取り", "γ0.4"),
     ("字の間", "γ0.4"),
@@ -360,15 +359,8 @@ impl Checker {
             self.check_anim(a, &format!("{lpath}/timeRemap"), &[1]);
         }
         if let Some(a) = &l.audio {
+            // 音量のキーフレームは書き出しとプレビューの音で鳴る（MV-0022 決定1）
             self.check_anim(&a.volume_db, &format!("{lpath}/audio/volumeDb"), &[1]);
-            // ⚠️ 書き出しは音量を1つの値で混ぜる＝キーフレームは黙って無視せず知らせる
-            if a.volume_db.keyframes.is_some() {
-                self.push(
-                    IssueCode::NotYetSupported,
-                    format!("{lpath}/audio/volumeDb"),
-                    not_yet("音量のキーフレーム"),
-                );
-            }
         }
         if let Some(c) = &l.camera {
             self.check_anim(&c.zoom, &format!("{lpath}/camera/zoom"), &[1]);

@@ -6,7 +6,10 @@
 
 pub mod args;
 
-use args::{encode_args, mix_args, probe_encoder_args, AudioInput, EncodeSpec, H264_ENCODERS};
+use args::{
+    encode_args, measure_args, mix_args, parse_ebur128, probe_encoder_args, AudioInput, EncodeSpec,
+    Master, H264_ENCODERS,
+};
 use mv_core::eval::is_visible_at;
 use mv_core::model::{AssetKind, AssetSource, LayerType, Project};
 use mv_core::validate::{validate, Issue};
@@ -27,6 +30,8 @@ pub enum ExportError {
     Ffmpeg(String),
     Io(std::io::Error),
     Cancelled,
+    /// 書き出しの指定が範囲の外（直してから書き出す）。
+    BadOption(String),
 }
 
 impl std::fmt::Display for ExportError {
@@ -45,6 +50,7 @@ impl std::fmt::Display for ExportError {
             ExportError::Ffmpeg(e) => write!(f, "FFmpeg が止まりました：{e}"),
             ExportError::Io(e) => write!(f, "ファイルを書けませんでした（{e}）。保存先と空き容量を確かめてください。"),
             ExportError::Cancelled => write!(f, "書き出しを止めました。"),
+            ExportError::BadOption(e) => write!(f, "{e}"),
         }
     }
 }
@@ -114,6 +120,110 @@ pub struct ExportOptions {
     pub composition_id: Option<String>,
     /// 無ければ自動で選ぶ。
     pub encoder: Option<String>,
+    /// 全体の音の大きさをそろえる目標（MV-0022 決定4）。None＝そろえない。既定は [`DEFAULT_LOUDNESS`]。
+    pub loudness: Option<LoudnessTarget>,
+}
+
+/// 全体の音の大きさの目標。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnessTarget {
+    /// 統合ラウドネス（LUFS）。
+    pub target_lufs: f64,
+    /// 真のピークの上限（dBTP）。
+    pub true_peak_db: f64,
+}
+
+/// 書き出しの既定＝配信の基準（-14 LUFS・-1 dBTP＝MV-0019 決定4）。
+pub const DEFAULT_LOUDNESS: LoudnessTarget = LoudnessTarget {
+    target_lufs: -14.0,
+    true_peak_db: -1.0,
+};
+
+/// これより小さい音は無音とみなす（上げ下げしない・そろえを断る）。BS.1770 の絶対のしきい（-70 LUFS）。
+pub const SILENT_LUFS: f64 = -70.0;
+
+/// 測った大きさ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    pub integrated_lufs: f64,
+    pub true_peak_db: f64,
+}
+
+/// 全体をそろえた結果（書き出しの結果に返す）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnessReport {
+    pub measured: Measured,
+    /// 上げ下げした量（dB）。無音なら None（何もしていない）。
+    pub gain_db: Option<f64>,
+    /// 尖りを抑えたか。
+    pub limited: bool,
+}
+
+/// 測った値と目標から、全体の仕上げを決める（純粋）。無音なら None。上げたあと真のピークが上限を超えるときだけ尖りを抑える。
+pub fn master_for(m: Measured, t: LoudnessTarget) -> Option<Master> {
+    if !m.integrated_lufs.is_finite() || m.integrated_lufs <= SILENT_LUFS {
+        return None;
+    }
+    let gain_db = t.target_lufs - m.integrated_lufs;
+    let limit_db = (m.true_peak_db + gain_db > t.true_peak_db).then_some(t.true_peak_db);
+    Some(Master { gain_db, limit_db })
+}
+
+/// 1 つのレイヤーの音を、今の音量のまま（キーフレームも含めて）測る（MV-0022 決定3）。音が無ければ知らせる。
+pub fn layer_loudness(
+    project: &Project,
+    layer_id: &str,
+    project_dir: &Path,
+    ffmpeg: &Path,
+) -> Result<Measured, ExportError> {
+    let comp = project
+        .compositions
+        .iter()
+        .find(|c| c.layers.iter().any(|l| l.id == layer_id))
+        .ok_or_else(|| {
+            ExportError::BadOption(format!(
+                "レイヤー {layer_id} が見つかりません。inspect で ID を確かめてください。"
+            ))
+        })?;
+    // そのレイヤーだけのコンポジション（ほかのレイヤーのソロに引きずられない＝ソロがあってもそのレイヤー自身だけ）
+    let mut only = comp.clone();
+    only.layers.retain(|l| l.id == layer_id);
+    let fps = f64::from(only.fps.num) / f64::from(only.fps.den);
+    let audio = audio_inputs(project, &only, project_dir, fps, ffmpeg)?;
+    if audio.is_empty() {
+        return Err(ExportError::BadOption(
+            "このレイヤーには鳴る音がありません（音を持たない・止めている・消音・見える範囲が外）。音のレイヤーを選んでください。".into(),
+        ));
+    }
+    measure_loudness(ffmpeg, &audio, f64::from(only.duration_frames) / fps, None)
+}
+
+/// 混ぜた音全体（`master` を渡せば仕上げたあと）の大きさを測る（BS.1770）。
+pub fn measure_loudness(
+    ffmpeg: &Path,
+    audio: &[AudioInput],
+    duration_sec: f64,
+    master: Option<Master>,
+) -> Result<Measured, ExportError> {
+    let out = Command::new(ffmpeg)
+        .args(measure_args(audio, duration_sec, master))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| ExportError::FfmpegNotFound(e.to_string()))?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(ExportError::Ffmpeg(last_lines(&text)));
+    }
+    let (integrated_lufs, true_peak_db) = parse_ebur128(&text).ok_or_else(|| {
+        ExportError::Ffmpeg(format!(
+            "音の大きさを読み取れませんでした（{}）。",
+            last_lines(&text)
+        ))
+    })?;
+    Ok(Measured {
+        integrated_lufs,
+        true_peak_db,
+    })
 }
 
 /// 書き出しの結果。
@@ -123,6 +233,8 @@ pub struct ExportReport {
     pub frames: u32,
     pub encoder: String,
     pub audio_layers: usize,
+    /// 全体の音をそろえた結果（そろえないとき・音が無いときは None）。
+    pub loudness: Option<LoudnessReport>,
 }
 
 /// 書き出す。`progress(済んだコマ, 全部のコマ)`。`cancel` が立ったら止めて、書きかけを消す。
@@ -156,6 +268,27 @@ pub fn export(
     let fps = comp.fps.num as f64 / comp.fps.den as f64;
     let audio = audio_inputs(project, comp, project_dir, fps, &opts.ffmpeg)?;
     let total = comp.duration_frames;
+    let duration_sec = total as f64 / fps;
+    // 全体の音をそろえる（MV-0022 決定4）＝先に混ぜた音を測ってから、一定の量の上げ下げ（と尖りを抑える）を決める
+    let loudness = match (opts.loudness, audio.is_empty()) {
+        (Some(t), false) => {
+            if !(-60.0..=0.0).contains(&t.target_lufs) || !(-24.0..=0.0).contains(&t.true_peak_db) {
+                return Err(ExportError::BadOption(format!(
+                    "音の大きさの目標（{} LUFS・{} dBTP）が範囲の外です。目標は -60〜0 LUFS、尖りの上限は -24〜0 dBTP にしてください。",
+                    t.target_lufs, t.true_peak_db
+                )));
+            }
+            let measured = measure_loudness(&opts.ffmpeg, &audio, duration_sec, None)?;
+            let master = master_for(measured, t);
+            let report = LoudnessReport {
+                measured,
+                gain_db: master.map(|m| m.gain_db),
+                limited: master.is_some_and(|m| m.limit_db.is_some()),
+            };
+            Some((report, master))
+        }
+        _ => None,
+    };
     let tmp = writing_path(&opts.out);
     let spec = EncodeSpec {
         width: comp.width,
@@ -163,7 +296,8 @@ pub fn export(
         fps: comp.fps,
         encoder: encoder.clone(),
         audio: audio.clone(),
-        duration_sec: total as f64 / fps,
+        duration_sec,
+        master: loudness.and_then(|(_, m)| m),
         out: tmp.display().to_string(),
     };
 
@@ -223,6 +357,7 @@ pub fn export(
         frames: total,
         encoder,
         audio_layers: audio.len(),
+        loudness: loudness.map(|(r, _)| r),
     })
 }
 
@@ -284,13 +419,6 @@ fn audio_inputs_at(
                 .find(|c| c.id == id)
                 .ok_or_else(|| ExportError::Render(RenderError::CompositionNotFound(id.into())))?;
             let inner_fps = f64::from(inner.fps.num) / f64::from(inner.fps.den);
-            let gain = l
-                .audio
-                .as_ref()
-                .map(|a| mv_core::eval::number_at(&a.volume_db, 0.0))
-                .transpose()
-                .map_err(|e| ExportError::Render(RenderError::Eval(format!("{e:?}"))))?
-                .unwrap_or(0.0);
             // 中の 0 秒＝外の startFrame。見える範囲（書き出しの範囲の中）で切る
             let offset = l.start_frame as f64 / fps;
             let lo = l.in_frame.max(0) as f64 / fps;
@@ -307,21 +435,22 @@ fn audio_inputs_at(
                 let path = remapped_wav(&key, ffmpeg, &inner_inputs, inner_dur, lo, hi, |t| {
                     mv_core::eval::source_sec(comp, l, t * fps)
                 })?;
-                v.push(AudioInput {
+                let placed = vec![AudioInput {
                     path,
                     source_start_sec: 0.0,
                     duration_sec: hi - lo,
                     at_sec: lo,
-                    volume_db: gain,
+                    volume_db: 0.0,
                     channels: 2,
-                });
+                }];
+                push_with_volume(&mut v, placed, l.audio.as_ref(), lo, hi, fps, ffmpeg)?;
                 continue;
             }
-            for i in inner_inputs {
-                if let Some(c) = place_nested(&i, offset, lo, hi, gain) {
-                    v.push(c);
-                }
-            }
+            let placed: Vec<AudioInput> = inner_inputs
+                .iter()
+                .filter_map(|i| place_nested(i, offset, lo, hi, 0.0))
+                .collect();
+            push_with_volume(&mut v, placed, l.audio.as_ref(), lo, hi, fps, ffmpeg)?;
             continue;
         }
         if !matches!(l.layer_type, LayerType::Audio | LayerType::Video)
@@ -336,11 +465,6 @@ fn audio_inputs_at(
         if audio.is_some_and(|a| a.muted) {
             continue;
         }
-        let volume_db = audio
-            .map(|a| mv_core::eval::number_at(&a.volume_db, 0.0))
-            .transpose()
-            .map_err(|e| ExportError::Render(RenderError::Eval(format!("{e:?}"))))?
-            .unwrap_or(0.0);
         let id = l.asset_id.as_deref().unwrap_or_default();
         let asset = project.assets.iter().find(|a| a.id == id).ok_or_else(|| {
             ExportError::Render(RenderError::Asset(format!(
@@ -415,26 +539,68 @@ fn audio_inputs_at(
             let wav = remapped_wav(&key, ffmpeg, &[src], src_dur, lo, hi, |t| {
                 mv_core::eval::source_sec(comp, l, t * fps)
             })?;
-            v.push(AudioInput {
+            let placed = vec![AudioInput {
                 path: wav,
                 source_start_sec: 0.0,
                 duration_sec: hi - lo,
                 at_sec: lo,
-                volume_db,
+                volume_db: 0.0,
                 channels: 2,
-            });
+            }];
+            push_with_volume(&mut v, placed, audio, lo, hi, fps, ffmpeg)?;
             continue;
         }
-        v.push(AudioInput {
+        let placed = vec![AudioInput {
             path: path.display().to_string(),
             source_start_sec: src0,
             duration_sec: dur,
             at_sec: at,
-            volume_db,
+            volume_db: 0.0,
             channels,
-        });
+        }];
+        let (lo, hi) = (start as f64 / fps, end as f64 / fps);
+        push_with_volume(&mut v, placed, audio, lo, hi, fps, ffmpeg)?;
     }
     Ok(v)
+}
+
+/// レイヤーの音（`placed`＝外の時刻に置いた・音量 0 dB）に、そのレイヤーの音量を当てて `out` に足す（MV-0022 決定1）。
+/// 固定値ならそのまま値を足す（FFmpeg の `volume`）。キーフレームがあれば、見える範囲（`lo`〜`hi` 秒）で混ぜて
+/// 各時刻の音量を掛けた音にする（時刻はこのコンポジションのフレーム＝位置や回転と同じ）。
+fn push_with_volume(
+    out: &mut Vec<AudioInput>,
+    placed: Vec<AudioInput>,
+    audio: Option<&mv_core::model::LayerAudio>,
+    lo: f64,
+    hi: f64,
+    fps: f64,
+    ffmpeg: &Path,
+) -> Result<(), ExportError> {
+    let Some(a) = audio else {
+        out.extend(placed);
+        return Ok(());
+    };
+    // 固定値があれば固定値が勝つのは [`mv_core::eval::number_at`] がそうする（ここで分けない）
+    if a.volume_db
+        .keyframes
+        .as_ref()
+        .is_some_and(|k| !k.is_empty())
+    {
+        if placed.is_empty() || hi <= lo {
+            return Ok(());
+        }
+        let key = format!("volume|{placed:?}|{:?}|{lo}|{hi}|{fps}", a.volume_db);
+        out.push(enveloped_wav(&key, ffmpeg, &placed, lo, hi, |t| {
+            mv_core::eval::number_at(&a.volume_db, t * fps)
+        })?);
+        return Ok(());
+    }
+    let gain = mv_core::eval::number_at(&a.volume_db, 0.0).map_err(eval_err)?;
+    out.extend(placed.into_iter().map(|i| AudioInput {
+        volume_db: i.volume_db + gain,
+        ..i
+    }));
+    Ok(())
 }
 
 /// 混ぜる音の速さ（タイムリマップの音を並べ直すときの標本の速さ）。
@@ -501,6 +667,90 @@ fn remapped_wav(
     hi: f64,
     sec_at: impl Fn(f64) -> Result<f64, mv_core::eval::EvalError>,
 ) -> Result<String, ExportError> {
+    cached_wav(key, ffmpeg, src, src_dur, |pcm| {
+        // 先に値を求めておく（壊れた値なら知らせる＝黙って無音にしない）
+        sec_at(lo).map_err(eval_err)?;
+        let frames = ((hi - lo) * f64::from(REMAP_RATE)).round().max(0.0) as usize;
+        Ok(remap_pcm(&pcm, REMAP_RATE, lo, frames, |t| {
+            sec_at(t).unwrap_or(f64::NAN)
+        }))
+    })
+}
+
+/// 音量の動き（キーフレーム）を掛けた音を一時の WAV にする（MV-0022 決定1）。
+/// `placed`（外の時刻に置いた音）を外の `lo`〜`hi` 秒で混ぜ、各時刻の音量（`db_at(秒)`）を [`apply_gain_envelope`] で掛ける。
+fn enveloped_wav(
+    key: &str,
+    ffmpeg: &Path,
+    placed: &[AudioInput],
+    lo: f64,
+    hi: f64,
+    db_at: impl Fn(f64) -> Result<f64, mv_core::eval::EvalError>,
+) -> Result<AudioInput, ExportError> {
+    let shifted: Vec<AudioInput> = placed
+        .iter()
+        .map(|i| AudioInput {
+            at_sec: i.at_sec - lo,
+            ..i.clone()
+        })
+        .collect();
+    let path = cached_wav(key, ffmpeg, &shifted, hi - lo, |pcm| {
+        apply_gain_envelope(&pcm, REMAP_RATE, lo, db_at)
+    })?;
+    Ok(AudioInput {
+        path,
+        source_start_sec: 0.0,
+        duration_sec: hi - lo,
+        at_sec: lo,
+        volume_db: 0.0,
+        channels: 2,
+    })
+}
+
+/// 音量の動きを求める細かさ（秒）。この間は dB を直線で補う（MV-0022 決定1）。
+pub const ENVELOPE_STEP_SEC: f64 = 0.001;
+
+/// 音（ステレオ・左右交互の f32・`rate`・外の `start_sec` 秒から）に、各時刻の音量（`db_at(秒)` の dB）を掛ける（純粋）。
+/// 音量は [`ENVELOPE_STEP_SEC`] ごとに求め、その間は dB で直線に補う。⚠️ 求められない値は知らせる（黙って無音や元の音量にしない）。
+pub fn apply_gain_envelope(
+    pcm: &[f32],
+    rate: u32,
+    start_sec: f64,
+    db_at: impl Fn(f64) -> Result<f64, mv_core::eval::EvalError>,
+) -> Result<Vec<f32>, ExportError> {
+    let frames = pcm.len() / 2;
+    let dur = frames as f64 / f64::from(rate);
+    let steps = (dur / ENVELOPE_STEP_SEC).ceil() as usize + 1;
+    let mut db = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        db.push(db_at(start_sec + k as f64 * ENVELOPE_STEP_SEC).map_err(eval_err)?);
+    }
+    let mut out = pcm.to_vec();
+    for (i, o) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let pos = i as f64 / f64::from(rate) / ENVELOPE_STEP_SEC;
+        let k = (pos.floor() as usize).min(steps - 1);
+        let w = pos - k as f64;
+        let d = db[k] * (1.0 - w) + db[k + 1] * w;
+        let g = 10f64.powf(d / 20.0) as f32;
+        o[0] *= g;
+        o[1] *= g;
+    }
+    Ok(out)
+}
+
+fn eval_err(e: mv_core::eval::EvalError) -> ExportError {
+    ExportError::Render(RenderError::Eval(format!("{e:?}")))
+}
+
+/// `src` を書き出しと同じ混ぜ方で `src_dur` 秒ほどき、`build` で作り直した音を一時の WAV にする。
+/// 中身（`key`）で名前を決めて使い回す（同じ中身なら作り直さない）。
+fn cached_wav(
+    key: &str,
+    ffmpeg: &Path,
+    src: &[AudioInput],
+    src_dur: f64,
+    build: impl FnOnce(Vec<f32>) -> Result<Vec<f32>, ExportError>,
+) -> Result<String, ExportError> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut h);
@@ -509,8 +759,6 @@ fn remapped_wav(
     if path.is_file() {
         return Ok(path.display().to_string());
     }
-    // 先に値を求めておく（壊れた値なら知らせる＝黙って無音にしない）
-    sec_at(lo).map_err(|e| ExportError::Render(RenderError::Eval(format!("{e:?}"))))?;
     let out = Command::new(ffmpeg)
         .args(mix_args(src, src_dur, REMAP_RATE))
         .stdin(Stdio::null())
@@ -528,10 +776,7 @@ fn remapped_wav(
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    let frames = ((hi - lo) * f64::from(REMAP_RATE)).round().max(0.0) as usize;
-    let remapped = remap_pcm(&pcm, REMAP_RATE, lo, frames, |t| {
-        sec_at(t).unwrap_or(f64::NAN)
-    });
+    let made = build(pcm)?;
     std::fs::create_dir_all(&dir).map_err(ExportError::Io)?;
     sweep_old(&dir, REMAP_KEEP);
     // 書きかけを読まれないよう、別の名前に書いてから置き換える
@@ -540,7 +785,7 @@ fn remapped_wav(
         h.finish(),
         std::process::id()
     ));
-    std::fs::write(&tmp, wav_f32(REMAP_RATE, &remapped)).map_err(ExportError::Io)?;
+    std::fs::write(&tmp, wav_f32(REMAP_RATE, &made)).map_err(ExportError::Io)?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
         std::fs::remove_file(&tmp).ok();
         // 同時に作った別の呼び出しが先に置いたなら、それを使う
@@ -698,7 +943,87 @@ pub fn parse_channels(info: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_channels, place_nested, remap_pcm, wav_f32, AudioInput};
+    use super::{
+        apply_gain_envelope, master_for, parse_channels, place_nested, remap_pcm, wav_f32,
+        AudioInput, LoudnessTarget, Measured,
+    };
+    use crate::args::Master;
+
+    #[test]
+    fn 音量の動きを掛ける_固定_直線_求められなければ知らせる() {
+        let pcm = vec![1.0f32; 2 * 1000];
+        // -6.0206 dB＝半分
+        let out = apply_gain_envelope(&pcm, 1000, 0.0, |_| Ok(-6.020_599_913)).unwrap();
+        assert!(
+            out.iter().all(|v| (v - 0.5).abs() < 1e-5),
+            "{:?}",
+            &out[..4]
+        );
+        // 0 秒 0 dB → 1 秒 -20 dB の直線（dB で）＝0.5 秒は -10 dB
+        let out = apply_gain_envelope(&pcm, 1000, 0.0, |t| Ok(-20.0 * t)).unwrap();
+        let g = |i: usize| f64::from(out[i * 2]);
+        assert!((g(0) - 1.0).abs() < 1e-6);
+        assert!((g(500) - 10f64.powf(-0.5)).abs() < 1e-4, "{}", g(500));
+        assert!((g(999) - 10f64.powf(-0.999)).abs() < 1e-3, "{}", g(999));
+        assert_eq!(out[1001], out[1000], "左右に同じだけ");
+        // 外の時刻（start_sec）から求める
+        let out = apply_gain_envelope(&pcm, 1000, 2.0, |t| Ok(if t < 2.5 { 0.0 } else { -20.0 }))
+            .unwrap();
+        assert!((f64::from(out[0]) - 1.0).abs() < 1e-6);
+        assert!((f64::from(out[1800]) - 0.1).abs() < 1e-5, "{}", out[1800]);
+        // ミリ秒の間は dB を直線で補う（標本ごとに求めない）＝0 ms の 0 dB と 1 ms の -20 dB の真ん中は -10 dB
+        let pcm8 = vec![1.0f32; 2 * 80];
+        let out = apply_gain_envelope(&pcm8, 8000, 0.0, |t| {
+            Ok(if t < 0.0005 { 0.0 } else { -20.0 })
+        })
+        .unwrap();
+        assert!((f64::from(out[0]) - 1.0).abs() < 1e-6);
+        assert!(
+            (f64::from(out[4 * 2]) - 10f64.powf(-0.5)).abs() < 1e-4,
+            "{}",
+            out[8]
+        );
+        assert!(
+            apply_gain_envelope(&pcm, 1000, 0.0, |_| Err(mv_core::eval::EvalError::NoValue))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn 全体の仕上げを決める_無音は触らない_尖りは超えるときだけ() {
+        let t = LoudnessTarget {
+            target_lufs: -14.0,
+            true_peak_db: -1.0,
+        };
+        let m = |i: f64, p: f64| Measured {
+            integrated_lufs: i,
+            true_peak_db: p,
+        };
+        assert_eq!(
+            master_for(m(-20.0, -8.0), t),
+            Some(Master {
+                gain_db: 6.0,
+                limit_db: None
+            })
+        );
+        // 上げると -1 を超える＝抑える
+        assert_eq!(
+            master_for(m(-20.0, -6.5), t),
+            Some(Master {
+                gain_db: 6.0,
+                limit_db: Some(-1.0)
+            })
+        );
+        // ちょうど -1＝抑えない
+        assert_eq!(master_for(m(-20.0, -7.0), t).unwrap().limit_db, None);
+        // 下げる
+        assert_eq!(master_for(m(-8.0, -0.5), t).unwrap().gain_db, -6.0);
+        assert_eq!(master_for(m(-8.0, -0.5), t).unwrap().limit_db, None);
+        // 無音
+        assert_eq!(master_for(m(-70.0, f64::NEG_INFINITY), t), None);
+        assert_eq!(master_for(m(f64::NEG_INFINITY, f64::NEG_INFINITY), t), None);
+        assert!(master_for(m(-69.9, -60.0), t).is_some());
+    }
 
     #[test]
     fn 音を並べ直す_等速_半分_逆向き_範囲の外は無音() {
