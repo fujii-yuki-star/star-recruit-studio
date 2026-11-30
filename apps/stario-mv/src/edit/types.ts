@@ -35,6 +35,8 @@ export interface Layer {
   assetId?: string;
   /** タイムリマップ＝そのフレームで見せる素材の秒（MV-0012）。 */
   timeRemap?: Animatable;
+  /** 音（音量は dB・0 が元のまま＝MV-0022）。音・映像・入れ子だけ。 */
+  audio?: { volumeDb: Animatable; muted: boolean };
   /** モーションブラーのスイッチ（MV-0013）。 */
   motionBlur?: boolean;
   /** 3D のレイヤー（奥行きのある平面＝MV-0018）。 */
@@ -210,7 +212,9 @@ export type Op =
     }
   | { op: "updateMarker"; markerId: string; patch: Record<string, unknown> }
   | { op: "removeMarkers"; markerIds: string[] }
-  | { op: "beatsToMarkers"; layerId: string };
+  | { op: "beatsToMarkers"; layerId: string }
+  | { op: "fadeAudio"; layerId: string; inFrames?: number; outFrames?: number }
+  | { op: "normalizeLoudness"; layerId: string; targetLufs?: number };
 
 /** レイヤーを直す編集（値の欄の操作は全部これ）。 */
 export type UpdateOp = Extract<Op, { op: "updateLayer" }>;
