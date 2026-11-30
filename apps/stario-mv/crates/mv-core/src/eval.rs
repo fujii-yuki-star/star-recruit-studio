@@ -648,6 +648,10 @@ pub fn parent_matrix(comp: &Composition, layer: &Layer, frame: f64) -> Result<Af
 
 /// 位置の道筋（MV-0016）。位置のキーが2つ未満なら None。⚠️ 点は描画と同じ値の求め方（道のりで等速の曲がりも同じ）。
 pub fn motion_path(comp: &Composition, layer: &Layer) -> Result<Option<MotionPath>, EvalError> {
+    // 3D のレイヤーとカメラの道筋は空間の中＝平面の道筋では描けない（MV-0018 の未解決の論点＝出さない）
+    if layer.three_d == Some(true) || layer.layer_type == crate::model::LayerType::Camera {
+        return Ok(None);
+    }
     let Some(ks) = layer
         .transform
         .position

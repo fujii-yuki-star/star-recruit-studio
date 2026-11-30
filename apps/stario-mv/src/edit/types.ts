@@ -35,6 +35,10 @@ export interface Layer {
   timeRemap?: Animatable;
   /** モーションブラーのスイッチ（MV-0013）。 */
   motionBlur?: boolean;
+  /** 3D のレイヤー（奥行きのある平面＝MV-0018）。 */
+  threeD?: boolean;
+  /** カメラ（MV-0018 決定2）。 */
+  camera?: { zoom: Animatable; pointOfInterest?: Animatable };
   blendMode?: BlendMode;
   transform?: Partial<Record<TransformKey, Animatable>>;
   text?: { text: string; fontFamily: string; fontSize: number; fill: Color } & Record<string, unknown>;
@@ -48,7 +52,7 @@ export interface Layer {
 /** 色＝[赤, 緑, 青, 不透明度]、各 0〜1（sRGB）。 */
 export type Color = [number, number, number, number];
 
-export type TransformKey = "anchor" | "position" | "scale" | "rotation" | "opacity";
+export type TransformKey = "anchor" | "position" | "scale" | "rotation" | "opacity" | "rotationX" | "rotationY";
 
 /** 値（数か、数の並び）。 */
 export type AnimValue = number | number[];

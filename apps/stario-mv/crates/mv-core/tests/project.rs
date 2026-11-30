@@ -575,6 +575,13 @@ fn 動きの道筋() {
     let path = mv_core::eval::motion_path(c, &child).unwrap().unwrap();
     assert_eq!(path.points[10], [1200.0, 0.0]);
     assert_eq!(path.keys[0].out, Some([1000.0, 60.0]));
+    // 3D のレイヤー・カメラは道筋を出さない（空間の道筋＝MV-0018 の未解決の論点）
+    let mut deep = l.clone();
+    deep.three_d = Some(true);
+    assert_eq!(mv_core::eval::motion_path(c, &deep).unwrap(), None);
+    let mut cam = l.clone();
+    cam.layer_type = LayerType::Camera;
+    assert_eq!(mv_core::eval::motion_path(c, &cam).unwrap(), None);
     // 位置のキーが1つ以下なら道筋は無い
     let mut still = l.clone();
     still.transform.position = Animatable::vector(&[5.0, 5.0]);

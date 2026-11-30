@@ -23,8 +23,8 @@ import {
 } from "./props";
 import { BLEND_MODES, type AnimValue, type Color, type Layer, type Op } from "./types";
 
-/** 成分の名前（2 成分＝x・y）。 */
-const AXES = ["x", "y"];
+/** 成分の名前（x・y・z）。 */
+const AXES = ["x", "y", "z"];
 
 /**
  * 値の欄（MV-0008 決定5）＝選んだレイヤーの値を数で直し、キーフレームを打つ（AE の型）。
@@ -96,7 +96,7 @@ export function PropsPanel(props: {
           {comps.map((c, i) => (
             <NumberScrub
               key={i}
-              label={def.dims === 2 ? `${def.label} ${AXES[i]}` : def.label}
+              label={def.dims >= 2 ? `${def.label} ${AXES[i]}` : def.label}
               value={c * def.factor}
               step={def.step}
               unit={def.unit}

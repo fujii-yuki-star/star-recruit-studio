@@ -18,6 +18,7 @@ import { usePaneSizes } from "./edit/layout";
 import { useEditor } from "./edit/useEditor";
 import { editKey, editOps } from "./edit/editKeys";
 import {
+  addCameraOp,
   compBlurOp,
   precomposeOp,
   sequenceOps,
@@ -633,6 +634,14 @@ export function App(): React.JSX.Element {
             title="ヌル（描かれない入れ物）を、いちばん手前に足す＝親にして、まとめて動かすため"
           >
             ヌルを足す
+          </button>
+          <button
+            type="button"
+            disabled={!editComp}
+            onClick={() => editComp && commit([addCameraOp(editComp)])}
+            title="カメラ（3D のレイヤーを写す・目標点を見る）を、いちばん手前に足す＝足した直後は今の見え方と同じ"
+          >
+            カメラを足す
           </button>
           <button
             type="button"

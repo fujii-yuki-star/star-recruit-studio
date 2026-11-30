@@ -130,6 +130,10 @@ pub const ANIM_PATHS: &[&str] = &[
     "/transform/opacity",
     "/shape/size",
     "/shape/cornerRadius",
+    "/transform/rotationX",
+    "/transform/rotationY",
+    "/camera/zoom",
+    "/camera/pointOfInterest",
 ];
 
 /// レイヤーの動かせる値を、そのフレームで求める（描画の核と同じ計算＝`mv_core::eval`・画面で書き写さない）。
