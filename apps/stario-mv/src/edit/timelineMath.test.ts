@@ -22,7 +22,7 @@ const comp: Composition = {
     { id: "A", name: "A", type: "solid", enabled: true, locked: false, inFrame: 10, outFrame: 40, startFrame: 10 },
     { id: "B", name: "B", type: "solid", enabled: true, locked: false, inFrame: 50, outFrame: 80, startFrame: 50 },
   ],
-  markers: [{ id: "mk_1", frame: 120 }],
+  markers: [{ id: "mk_1", frame: 120, kind: "free" }],
 };
 
 describe("時刻と位置", () => {

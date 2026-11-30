@@ -440,6 +440,43 @@ impl Ops {
             warnings.extend(plan.warnings);
             op[tx::RESOLVED_ASSET] = plan.asset;
         }
+        // 拍をマーカーにする下ごしらえ（解析して結果を書き足す＝取引の中は純粋のまま・MV-0021 決定1）
+        for (i, op) in ops.iter_mut().enumerate() {
+            if op["op"] != "beatsToMarkers" {
+                continue;
+            }
+            let fail = |m: String| {
+                OpError::new(
+                    "opFailed",
+                    format!("{i} 番目の操作（beatsToMarkers）を当てられませんでした。何も変えていません：{m}"),
+                )
+            };
+            let layer_id = op["layerId"].as_str().unwrap_or_default();
+            let asset_id = before["compositions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|c| c["layers"].as_array().into_iter().flatten())
+                .find(|l| l["id"].as_str() == Some(layer_id))
+                .ok_or_else(|| {
+                    fail(format!(
+                        "レイヤー {layer_id} が見つかりません。inspect で ID を確かめてください。"
+                    ))
+                })?
+                .get("assetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fail("音の素材を指すレイヤー（音・映像）を選んでください。".into()))?
+                .to_string();
+            let (f, b) = self
+                .analyze(&dir, &before, &asset_id, op)
+                .map_err(|e| fail(e.message))?
+                .0;
+            op[tx::RESOLVED_BEATS] = json!({
+                "beats": b.beats,
+                "downbeats": b.downbeats,
+                "sections": mv_audio::sections(&f, &b),
+            });
+        }
         // 動きのプリセットの下ごしらえ（名前から中身を読む＝取引の中は純粋のまま・MV-0017 決定5）
         let config = settings::config_dir();
         for (i, op) in ops.iter_mut().enumerate() {
@@ -595,17 +632,28 @@ impl Ops {
         })))
     }
 
-    /// 音を調べる（MV-0020 決定5）。動画は変えない（解析の結果は cache/ に置く）。
-    fn analyze_audio(&mut self, args: &Value) -> Result<Output, OpError> {
-        let dir = self.project_dir(args)?;
-        let (doc, _) = read_doc(&dir)?;
-        let project: Project = serde_json::from_value(doc).map_err(|e| {
+    /// 素材を解析して拍を求める（`analyzeAudio`・`beatsToMarkers` で同じもの＝MV-0020・MV-0021）。3 つ目＝キャッシュから読んだか。
+    #[allow(clippy::type_complexity)]
+    fn analyze(
+        &self,
+        dir: &Path,
+        doc: &Value,
+        id: &str,
+        args: &Value,
+    ) -> Result<
+        (
+            (mv_audio::Features, mv_audio::Beats),
+            mv_audio::BeatOptions,
+            bool,
+        ),
+        OpError,
+    > {
+        let project: Project = serde_json::from_value(doc.clone()).map_err(|e| {
             OpError::new(
                 "invalidProject",
                 format!("動画の形が読めません（{e}）。validate で直してください。"),
             )
         })?;
-        let id = args["assetId"].as_str().unwrap_or_default();
         let asset = project.assets.iter().find(|a| a.id == id).ok_or_else(|| {
             OpError::new(
                 "notFound",
@@ -628,7 +676,7 @@ impl Ops {
         };
         let ffmpeg = mv_export::locate_ffmpeg(self.settings.ffmpeg.as_deref(), &[])
             .map_err(|e| OpError::new("settings", e.to_string()))?;
-        let (f, cached) = mv_audio::load_or_analyze(&ffmpeg, &dir, &path, asset.sha256.as_deref())
+        let (f, cached) = mv_audio::load_or_analyze(&ffmpeg, dir, &path, asset.sha256.as_deref())
             .map_err(|m| OpError::new("analyze", m))?;
         let opt = mv_audio::BeatOptions {
             beats_per_bar: args
@@ -640,6 +688,15 @@ impl Ops {
             first_beat_sec: args.get("firstBeatSec").and_then(Value::as_f64),
         };
         let b = mv_audio::beats(&f, &opt);
+        Ok(((f, b), opt, cached))
+    }
+
+    /// 音を調べる（MV-0020 決定5）。動画は変えない（解析の結果は cache/ に置く）。
+    fn analyze_audio(&mut self, args: &Value) -> Result<Output, OpError> {
+        let dir = self.project_dir(args)?;
+        let (doc, _) = read_doc(&dir)?;
+        let id = args["assetId"].as_str().unwrap_or_default();
+        let ((f, b), opt, cached) = self.analyze(&dir, &doc, id, args)?;
         let r = |x: f64, k: f64| (x * k).round() / k;
         let secs = |v: &[f64]| v.iter().map(|t| r(*t, 10000.0)).collect::<Vec<_>>();
         let summary = |i: usize| {
@@ -654,6 +711,7 @@ impl Ops {
             "bpm": b.bpm.map(|v| r(v, 100.0)),
             "beats": secs(&b.beats),
             "downbeats": secs(&b.downbeats),
+            "sections": secs(&mv_audio::sections(&f, &b)),
             "beatsPerBar": opt.beats_per_bar,
             "bands": { "low": summary(0), "mid": summary(1), "high": summary(2) },
             "cached": cached,

@@ -20,6 +20,13 @@ import {
   xToFrame,
   zoomed,
 } from "./timelineMath";
+import {
+  MARKER_KIND_LABEL,
+  editMarkerOp,
+  moveMarkerOp,
+  removeMarkerOp,
+} from "./markers";
+import type { MarkerKind } from "./types";
 import { keyFramesOf } from "./props";
 import {
   clickKey,
@@ -378,7 +385,15 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
     if (drag.kind === "keys") {
       const df = xToFrame(e.clientX - drag.x0, ppf);
       const delta =
-        df + (snapping ? snapOffset([drag.grab + df], [playhead], ppf) : 0);
+        // キーもマーカー（拍の格子）に吸着する（MV-0021 決定4）
+        df +
+        (snapping
+          ? snapOffset(
+              [drag.grab + df],
+              [playhead, ...comp.markers.map((m) => m.frame)],
+              ppf,
+            )
+          : 0);
       const ops = moveKeysOps(comp, drag.keys, delta);
       if (delta !== drag.delta || !drag.moved) {
         props.onTrial(ops.length > 0 ? ops : null);
@@ -442,6 +457,15 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
     );
   };
   const [scrubbing, setScrubbing] = useState(false);
+  // マーカーを掴んで動かす・名前と種類を直す（MV-0021 決定2）
+  const [markerDrag, setMarkerDrag] = useState<{
+    id: string;
+    x0: number;
+    frame0: number;
+    frame: number;
+  } | null>(null);
+  const [editingMarker, setEditingMarker] = useState<string | null>(null);
+  const editing = comp.markers.find((m) => m.id === editingMarker) ?? null;
 
   const head = frameToX(playhead, ppf);
   const ticks = rulerTicks(comp, ppf);
@@ -494,14 +518,84 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                 {t.label}
               </span>
             ))}
-            {comp.markers.map((m) => (
-              <span
-                key={m.id}
-                className="tl-marker"
-                style={{ left: frameToX(m.frame, ppf) }}
-                title="マーカー"
+            {comp.markers.map((m) => {
+              const f = markerDrag?.id === m.id ? markerDrag.frame : m.frame;
+              return (
+                <span
+                  key={m.id}
+                  role="button"
+                  className={`tl-marker kind-${m.kind}`}
+                  data-testid={`marker-${m.id}`}
+                  aria-label={`${MARKER_KIND_LABEL[m.kind]}のマーカー${m.label ? `「${m.label}」` : ""}（${m.frame}）`}
+                  title={`${MARKER_KIND_LABEL[m.kind]}${m.label ? `：${m.label}` : ""}（${m.frame}）＝掴んで動かす・ダブルクリックで名前と種類を直す・Ctrl を押しながら押すと消す`}
+                  style={{ left: frameToX(f, ppf) }}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    if (e.button !== 0) return;
+                    if (e.ctrlKey || e.metaKey) {
+                      props.onCommit([removeMarkerOp(m)]);
+                      return;
+                    }
+                    (e.currentTarget as HTMLElement).setPointerCapture?.(
+                      e.pointerId,
+                    );
+                    setMarkerDrag({
+                      id: m.id,
+                      x0: e.clientX,
+                      frame0: m.frame,
+                      frame: m.frame,
+                    });
+                  }}
+                  onPointerMove={(e) => {
+                    if (markerDrag?.id !== m.id) return;
+                    const raw =
+                      markerDrag.frame0 +
+                      xToFrame(e.clientX - markerDrag.x0, ppf);
+                    // 吸着（自分以外のマーカー・帯の端・今の時刻）
+                    const others = {
+                      ...comp,
+                      markers: comp.markers.filter((x) => x.id !== m.id),
+                    };
+                    const next =
+                      raw +
+                      (snapping
+                        ? snapOffset(
+                            [raw],
+                            snapTargets(others, playhead, new Set()),
+                            ppf,
+                          )
+                        : 0);
+                    if (next !== markerDrag.frame)
+                      setMarkerDrag({ ...markerDrag, frame: next });
+                  }}
+                  onPointerUp={() => {
+                    const d = markerDrag;
+                    setMarkerDrag(null);
+                    if (!d || d.id !== m.id) return;
+                    const op = moveMarkerOp(comp, m, d.frame);
+                    if (op) props.onCommit([op]);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setEditingMarker(m.id);
+                  }}
+                />
+              );
+            })}
+            {editing && (
+              <MarkerEditor
+                key={editing.id}
+                left={frameToX(editing.frame, ppf)}
+                label={editing.label ?? ""}
+                kind={editing.kind}
+                onDone={(label, kind) => {
+                  setEditingMarker(null);
+                  const op = editMarkerOp(editing, label, kind);
+                  if (op) props.onCommit([op]);
+                }}
+                onCancel={() => setEditingMarker(null)}
               />
-            ))}
+            )}
           </div>
         </div>
         {rows.slice(first, last).map((row, k) => {
@@ -799,4 +893,50 @@ export function rulerTicks(
     });
   }
   return out;
+}
+
+/** マーカーの名前と種類を直す小さな欄（ダブルクリックで出る・Enter で決める・Esc でやめる）。 */
+function MarkerEditor(props: {
+  left: number;
+  label: string;
+  kind: MarkerKind;
+  onDone: (label: string, kind: MarkerKind) => void;
+  onCancel: () => void;
+}): React.JSX.Element {
+  const [label, setLabel] = useState(props.label);
+  const [kind, setKind] = useState<MarkerKind>(props.kind);
+  return (
+    <div
+      className="tl-marker-edit"
+      style={{ left: props.left }}
+      data-testid="marker-editor"
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <input
+        aria-label="マーカーの名前"
+        value={label}
+        autoFocus
+        onChange={(e) => setLabel(e.target.value)}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") props.onDone(label, kind);
+          else if (e.key === "Escape") props.onCancel();
+        }}
+      />
+      <select
+        aria-label="マーカーの種類"
+        value={kind}
+        onChange={(e) => setKind(e.target.value as MarkerKind)}
+      >
+        {(Object.keys(MARKER_KIND_LABEL) as MarkerKind[]).map((k) => (
+          <option key={k} value={k}>
+            {MARKER_KIND_LABEL[k]}
+          </option>
+        ))}
+      </select>
+      <button type="button" onClick={() => props.onDone(label, kind)}>
+        決める
+      </button>
+    </div>
+  );
 }

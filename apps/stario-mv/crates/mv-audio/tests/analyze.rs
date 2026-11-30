@@ -326,3 +326,74 @@ fn 続く雑音の上のクリックでもテンポと拍を取る() {
         .count();
     assert!(near + 2 >= truth.len(), "{near}/{}", truth.len());
 }
+
+#[test]
+fn 区切りの候補は音の様子が変わる小節の頭() {
+    // 120 BPM・4 拍子・32 小節（1 小節 2 秒）。0〜7 小節はクリックだけ・8〜15 は低音・16〜23 は中音・24〜31 はクリックだけ
+    let first = 0.3;
+    let truth = grid(120.0, first, 64.3);
+    let hits: Vec<(f64, f32)> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (*t, if i % 4 == 0 { 0.9 } else { 0.5 }))
+        .collect();
+    let mut pcm = clicks(64.3, &hits);
+    for (i, p) in pcm.iter_mut().enumerate() {
+        let t = i as f64 / SR;
+        let bar = ((t - first) / 2.0).floor();
+        if (8.0..16.0).contains(&bar) {
+            *p += (0.4 * (2.0 * PI * 80.0 * t).sin()) as f32;
+        } else if (16.0..24.0).contains(&bar) {
+            *p += (0.3 * (2.0 * PI * 1000.0 * t).sin()) as f32;
+        }
+    }
+    let f = features(&pcm);
+    let b = beats(&f, &BeatOptions::default());
+    let s = sections(&f, &b);
+    for want in [16.3, 32.3, 48.3] {
+        assert!(s.iter().any(|x| (x - want).abs() < 0.05), "{want}: {s:?}");
+    }
+    assert!(s.len() <= 4, "{s:?}");
+    assert!(
+        s.windows(2).all(|w| w[1] - w[0] >= 8.0 - 0.1),
+        "4 小節（8 秒）以上あける: {s:?}"
+    );
+    // 小節が足りなければ空
+    let short = features(&clicks(
+        6.0,
+        &grid(120.0, 0.3, 6.0)
+            .iter()
+            .map(|t| (*t, 0.8))
+            .collect::<Vec<_>>(),
+    ));
+    assert!(sections(&short, &beats(&short, &BeatOptions::default())).is_empty());
+}
+
+#[test]
+fn 区切りの候補どうしは4小節あける() {
+    // 32 小節。8・10・12 小節から音を1つずつ重ねる＝変わり目が 2 小節おきに続く（前後 4 小節の違いの山が近くに並ぶ）
+    let first = 0.3;
+    let truth = grid(120.0, first, 64.3);
+    let hits: Vec<(f64, f32)> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (*t, if i % 4 == 0 { 0.9 } else { 0.5 }))
+        .collect();
+    let mut pcm = clicks(64.3, &hits);
+    for (i, p) in pcm.iter_mut().enumerate() {
+        let t = i as f64 / SR;
+        let bar = ((t - first) / 2.0).floor();
+        for (from, hz) in [(8.0, 80.0), (10.0, 1000.0), (12.0, 3000.0)] {
+            if bar >= from {
+                *p += (0.3 * (2.0 * PI * hz * t).sin()) as f32;
+            }
+        }
+    }
+    let f = features(&pcm);
+    let s = sections(&f, &beats(&f, &BeatOptions::default()));
+    assert!(!s.is_empty(), "{s:?}");
+    assert!(
+        s.windows(2).all(|w| w[1] - w[0] >= 8.0 - 0.1),
+        "4 小節（8 秒）以上あける: {s:?}"
+    );
+}

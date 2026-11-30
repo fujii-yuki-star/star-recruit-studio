@@ -247,9 +247,37 @@ input:focus-visible {
   bottom: 0;
   width: 0;
   height: 0;
-  margin-left: -4px;
-  border: 4px solid transparent;
+  margin-left: -5px;
+  border: 5px solid transparent;
   border-bottom-color: var(--warn);
+  cursor: ew-resize;
+  z-index: 2;
+}
+/* 種類ごとの色と大きさ（MV-0021 決定2）＝小節は大きく・拍は小さく・区切りは目立つ色 */
+.tl-marker.kind-beat {
+  margin-left: -3px;
+  border-width: 3px;
+  border-bottom-color: var(--muted);
+}
+.tl-marker.kind-bar {
+  border-bottom-color: var(--accent);
+}
+.tl-marker.kind-section {
+  margin-left: -6px;
+  border-width: 6px;
+  border-bottom-color: #4fc3f7;
+}
+.tl-marker-edit {
+  position: absolute;
+  top: 100%;
+  z-index: 5;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--panel, #222);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  transform: translateX(-50%);
 }
 .tl-row {
   position: absolute;

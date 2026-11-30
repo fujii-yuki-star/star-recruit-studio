@@ -272,6 +272,58 @@
                   "preset": { "type": "string", "minLength": 1 },
                   "atFrame": { "type": "integer" }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "frame", "kind"],
+                "description": "マーカーを打つ（MV-0021 決定2）。compositionId を省けば mainCompositionId。kind は beat（拍）・bar（小節）・section（区切り）・free（自由）。id を省けば発行して created に返す。",
+                "properties": {
+                  "op": { "const": "addMarker" },
+                  "compositionId": { "type": "string" },
+                  "id": { "type": "string" },
+                  "frame": { "type": "integer" },
+                  "kind": { "enum": ["beat", "bar", "section", "free"] },
+                  "label": { "type": "string" },
+                  "durationFrames": { "type": "integer", "minimum": 0 },
+                  "color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 4, "maxItems": 4 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "markerId", "patch"],
+                "description": "マーカーを直す（MV-0021 決定2）。patch は JSON Merge Patch（frame・kind・label・durationFrames・color）。ID は変えられない。",
+                "properties": {
+                  "op": { "const": "updateMarker" },
+                  "markerId": { "type": "string" },
+                  "patch": { "type": "object" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "markerIds"],
+                "description": "マーカーを消す（MV-0021 決定2）。無い ID があれば何も変えずに断る。",
+                "properties": {
+                  "op": { "const": "removeMarkers" },
+                  "markerIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "layerId"],
+                "description": "音のレイヤー（音・音つきの映像）を解析して（analyzeAudio と同じ）、拍を beat・小節の頭を bar（label＝小節の番号）・区切りの候補を section のマーカーとして、そのレイヤーのコンポジションに置く（MV-0021 決定1）。素材の秒はレイヤーの置き方（startFrame・速度・タイムリマップ）でフレームに換算し、見える範囲の外は置かない。replace（既定 true）＝そのコンポジションの今の beat・bar のマーカーを置き換える（section・free は残す）。sections（既定 true）＝区切りの候補を置く（同じフレームに section があれば置かない）。beatsPerBar・bpm・firstBeatSec は analyzeAudio と同じ。",
+                "properties": {
+                  "op": { "const": "beatsToMarkers" },
+                  "layerId": { "type": "string" },
+                  "beatsPerBar": { "type": "integer", "minimum": 1, "maximum": 16 },
+                  "bpm": { "type": "number", "exclusiveMinimum": 0 },
+                  "firstBeatSec": { "type": "number", "minimum": 0 },
+                  "replace": { "type": "boolean" },
+                  "sections": { "type": "boolean" }
+                }
               }
             ]
           }

@@ -31,6 +31,8 @@ export interface Layer {
   parentId?: string | null;
   /** 入れ子のレイヤーが指すコンポジション（MV-0011）。 */
   compositionId?: string;
+  /** 素材（映像・画像・音）。 */
+  assetId?: string;
   /** タイムリマップ＝そのフレームで見せる素材の秒（MV-0012）。 */
   timeRemap?: Animatable;
   /** モーションブラーのスイッチ（MV-0013）。 */
@@ -41,18 +43,32 @@ export interface Layer {
   camera?: { zoom: Animatable; pointOfInterest?: Animatable };
   blendMode?: BlendMode;
   transform?: Partial<Record<TransformKey, Animatable>>;
-  text?: { text: string; fontFamily: string; fontSize: number; fill: Color } & Record<string, unknown>;
+  text?: {
+    text: string;
+    fontFamily: string;
+    fontSize: number;
+    fill: Color;
+  } & Record<string, unknown>;
   solid?: { color: Color; width: number; height: number };
-  shape?: { kind: "rectangle" | "ellipse" | "path"; size?: Animatable; cornerRadius?: Animatable; fill?: Color } & Record<
-    string,
-    unknown
-  >;
+  shape?: {
+    kind: "rectangle" | "ellipse" | "path";
+    size?: Animatable;
+    cornerRadius?: Animatable;
+    fill?: Color;
+  } & Record<string, unknown>;
 }
 
 /** 色＝[赤, 緑, 青, 不透明度]、各 0〜1（sRGB）。 */
 export type Color = [number, number, number, number];
 
-export type TransformKey = "anchor" | "position" | "scale" | "rotation" | "opacity" | "rotationX" | "rotationY";
+export type TransformKey =
+  | "anchor"
+  | "position"
+  | "scale"
+  | "rotation"
+  | "opacity"
+  | "rotationX"
+  | "rotationY";
 
 /** 値（数か、数の並び）。 */
 export type AnimValue = number | number[];
@@ -95,9 +111,16 @@ export const BLEND_MODES = [
 ] as const;
 export type BlendMode = (typeof BLEND_MODES)[number];
 
+/** マーカーの種類（schema の `Marker.kind`）＝拍・小節・区切り・自由。 */
+export type MarkerKind = "beat" | "bar" | "section" | "free";
+
 export interface Marker {
   id: string;
   frame: number;
+  kind: MarkerKind;
+  label?: string;
+  durationFrames?: number;
+  color?: Color;
 }
 
 export interface Composition {
@@ -111,7 +134,12 @@ export interface Composition {
   layers: Layer[];
   markers: Marker[];
   /** モーションブラー（MV-0013）。かかるのは、ここの enabled とレイヤーの motionBlur の両方が true のときだけ。 */
-  motionBlur?: { enabled: boolean; shutterAngle?: number; shutterPhase?: number; samples?: number };
+  motionBlur?: {
+    enabled: boolean;
+    shutterAngle?: number;
+    shutterPhase?: number;
+    samples?: number;
+  };
 }
 
 export interface Asset {
@@ -147,10 +175,24 @@ export interface EditDoc {
 
 /** 取引の中の1つの編集（`mv-operations.json` の `applyTransaction` の `ops`）。 */
 export type Op =
-  | { op: "addLayer"; layer: Record<string, unknown>; index?: number; compositionId?: string }
-  | { op: "importAsset"; path: string; mode?: "copy" | "reference"; name?: string }
+  | {
+      op: "addLayer";
+      layer: Record<string, unknown>;
+      index?: number;
+      compositionId?: string;
+    }
+  | {
+      op: "importAsset";
+      path: string;
+      mode?: "copy" | "reference";
+      name?: string;
+    }
   | { op: "updateLayer"; layerId: string; patch: Record<string, unknown> }
-  | { op: "updateComposition"; compositionId: string; patch: Record<string, unknown> }
+  | {
+      op: "updateComposition";
+      compositionId: string;
+      patch: Record<string, unknown>;
+    }
   | { op: "removeLayer"; layerId: string }
   | { op: "moveLayer"; layerId: string; index: number }
   | { op: "splitLayer"; layerId: string; frame: number }
@@ -158,7 +200,17 @@ export type Op =
   | { op: "precompose"; layerIds: string[]; name?: string }
   | { op: "setSpeed"; layerId: string; percent: number }
   | { op: "enableTimeRemap"; layerId: string; enabled: boolean }
-  | { op: "applyPreset"; layerIds: string[]; preset: string; atFrame: number };
+  | { op: "applyPreset"; layerIds: string[]; preset: string; atFrame: number }
+  | {
+      op: "addMarker";
+      compositionId?: string;
+      frame: number;
+      kind: MarkerKind;
+      label?: string;
+    }
+  | { op: "updateMarker"; markerId: string; patch: Record<string, unknown> }
+  | { op: "removeMarkers"; markerIds: string[] }
+  | { op: "beatsToMarkers"; layerId: string };
 
 /** レイヤーを直す編集（値の欄の操作は全部これ）。 */
 export type UpdateOp = Extract<Op, { op: "updateLayer" }>;
