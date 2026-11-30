@@ -224,6 +224,10 @@ pub fn label_of(ops: &[Value], user: bool) -> String {
             "importAsset" => "素材を取り込む",
             "removeAsset" => "素材を外す",
             "applyPreset" => "動きのプリセット",
+            "addMarker" => "マーカーを打つ",
+            "updateMarker" => "マーカーを直す",
+            "removeMarkers" => "マーカーを消す",
+            "beatsToMarkers" => "拍をマーカーに",
             _ => "編集",
         };
         if !names.contains(&n) {

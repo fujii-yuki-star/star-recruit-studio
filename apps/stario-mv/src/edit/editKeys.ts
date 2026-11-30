@@ -7,6 +7,7 @@ import {
   stackStepOps,
   trimToPlayheadOps,
 } from "./layerOps";
+import { addMarkerOp } from "./markers";
 import type { Composition, Op } from "./types";
 
 export type EditKey =
@@ -32,14 +33,17 @@ export type EditKey =
   | "easeOut"
   | "prevKey"
   | "nextKey"
-  | "graph";
+  | "graph"
+  | "marker";
 
 /**
  * キー → 編集の名前（編集のキーでなければ null）。
  * `[` `]`＝始まり／終わりを今の時刻へ・`Alt+[` `Alt+]`＝今の時刻で切る・`Ctrl+Shift+D`＝分割・
  * `Delete`＝消す・`Shift+Delete`＝消して詰める・`Ctrl+]` `Ctrl+[`＝重なりの順・`Ctrl+A`＝全部選ぶ・`S`＝吸着。
  */
-export function editKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): EditKey | null {
+export function editKey(
+  e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
+): EditKey | null {
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   // 元に戻す＝Ctrl+Z・やり直す＝Ctrl+Shift+Z（AE の型）と Ctrl+Y（Windows の慣れ）＝MV-0009 決定6
@@ -54,8 +58,17 @@ export function editKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "
   if (ctrl && e.altKey && !e.shiftKey && k === "h") return "hold";
   // グラフ＝Shift+F3（AE と同じ・MV-0015 決定1）
   if (k === "F3" && e.shiftKey && !ctrl && !e.altKey) return "graph";
-  if (k === "F9" && !e.altKey) return ctrl ? (e.shiftKey ? "easeOut" : null) : e.shiftKey ? "easeIn" : "easeBoth";
+  if (k === "F9" && !e.altKey)
+    return ctrl
+      ? e.shiftKey
+        ? "easeOut"
+        : null
+      : e.shiftKey
+        ? "easeIn"
+        : "easeBoth";
   if (ctrl && !e.shiftKey && k === "a") return "selectAll";
+  // マーカーを打つ＝*（テンキーの掛け算・AE と同じ・MV-0021 決定2）
+  if (!ctrl && !e.altKey && k === "*") return "marker";
   if (ctrl && k === "]") return "forward";
   if (ctrl && k === "[") return "backward";
   if (ctrl) return null;
@@ -76,7 +89,8 @@ export function editKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "
 
 /** 編集のキー → 取引の中身（選んでいるレイヤー・今の時刻）。 */
 export function editOps(
-  key: Exclude<EditKey, 
+  key: Exclude<
+    EditKey,
     | "selectAll"
     | "snap"
     | "undo"
@@ -115,5 +129,7 @@ export function editOps(
       return stackStepOps(comp, selected, "forward");
     case "backward":
       return stackStepOps(comp, selected, "backward");
+    case "marker":
+      return [addMarkerOp(comp, playhead)];
   }
 }

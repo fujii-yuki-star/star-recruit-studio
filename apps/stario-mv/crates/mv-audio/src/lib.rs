@@ -299,6 +299,95 @@ pub fn beats(f: &Features, opt: &BeatOptions) -> Beats {
     }
 }
 
+/// 区切りの候補を見る前後の小節の数（MV-0021 決定3）。
+pub const SECTION_BARS: usize = 4;
+
+/// 区切りの候補（素材の秒＝小節の頭）＝前後 4 小節の音の様子（表示用 24 帯と 3 音域の平均）の違いが目立って大きい所。
+/// 候補どうしは 4 小節以上あける（MV-0021 決定3）。小節が足りなければ空。
+pub fn sections(f: &Features, b: &Beats) -> Vec<f64> {
+    let d = &b.downbeats;
+    let k = SECTION_BARS;
+    if d.len() < 2 * k + 1 {
+        return vec![];
+    }
+    // 小節ごとの様子（その小節のずらしの平均）
+    let bar_vec = |i: usize| {
+        let (s, e) = (d[i], d.get(i + 1).copied().unwrap_or(f.duration_sec));
+        let mut v = vec![0.0f64; DISPLAY_BANDS + 3];
+        let mut n = 0.0;
+        for (j, (row24, row3)) in f.bands24.iter().zip(&f.bands3).enumerate() {
+            let t = f.frame_time(j);
+            if t < s || t >= e {
+                continue;
+            }
+            for (x, r) in v.iter_mut().zip(row24.iter().chain(row3.iter())) {
+                *x += level(*r);
+            }
+            n += 1.0;
+        }
+        if n > 0.0 {
+            v.iter_mut().for_each(|x| *x /= n);
+        }
+        v
+    };
+    let bars: Vec<Vec<f64>> = (0..d.len()).map(bar_vec).collect();
+    let mean_of = |r: std::ops::Range<usize>| {
+        let mut m = vec![0.0f64; DISPLAY_BANDS + 3];
+        for i in r.clone() {
+            for (a, x) in m.iter_mut().zip(&bars[i]) {
+                *a += x / r.len() as f64;
+            }
+        }
+        m
+    };
+    // 小節の頭 i での違い（前 4 小節と後 4 小節の平均の距離）
+    let novelty: Vec<(usize, f64)> = (k..=d.len() - k)
+        .map(|i| {
+            let (p, q) = (mean_of(i - k..i), mean_of(i..i + k));
+            (
+                i,
+                p.iter()
+                    .zip(&q)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f64>()
+                    .sqrt(),
+            )
+        })
+        .collect();
+    let n = novelty.len() as f64;
+    let mean = novelty.iter().map(|x| x.1).sum::<f64>() / n;
+    let sd = (novelty
+        .iter()
+        .map(|x| (x.1 - mean) * (x.1 - mean))
+        .sum::<f64>()
+        / n)
+        .sqrt();
+    // 目立って大きい（平均 ＋ 標準偏差の半分より上）山を、大きい順に・4 小節以上あけて選ぶ
+    let mut peaks: Vec<(usize, f64)> = novelty
+        .iter()
+        .enumerate()
+        .filter(|(j, (_, v))| {
+            let left = j.checked_sub(1).map_or(f64::MIN, |p| novelty[p].1);
+            let right = novelty.get(j + 1).map_or(f64::MIN, |x| x.1);
+            *v > mean + 0.5 * sd && *v >= left && *v > right
+        })
+        .map(|(_, x)| *x)
+        .collect();
+    peaks.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    let mut picked: Vec<usize> = Vec::new();
+    for (i, _) in peaks {
+        if picked.iter().all(|p| p.abs_diff(i) >= k) {
+            picked.push(i);
+        }
+    }
+    picked.sort_unstable();
+    picked.into_iter().map(|i| d[i]).collect()
+}
+
 /// 拍の時刻に直線を引いた傾き（最小二乗）からのテンポ。拍が 4 つ未満なら None。
 fn fitted_bpm(beats: &[f64]) -> Option<f64> {
     let n = beats.len();
@@ -400,7 +489,8 @@ pub fn track(o: &[f64], hop_sec: f64, bpm: f64) -> Vec<usize> {
                 found = true;
             }
         }
-        if found {
+        // つないで得にならない（前の並びの点が 0 以下）なら、ここから新しく並べる＝曲の頭の前の弱い所に最初の拍が付かない
+        if found && best.0 > 0.0 {
             score[t] = o[t] + best.0;
             prev[t] = best.1;
         } else {

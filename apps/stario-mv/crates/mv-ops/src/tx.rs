@@ -32,6 +32,10 @@ pub const TX_OPS: &[&str] = &[
     "importAsset",
     "removeAsset",
     "applyPreset",
+    "addMarker",
+    "updateMarker",
+    "removeMarkers",
+    "beatsToMarkers",
 ];
 
 /// 取り込みの下ごしらえ（[`crate::import`]）が `importAsset` に書き足す、素材の記録の鍵。
@@ -39,6 +43,8 @@ pub const TX_OPS: &[&str] = &[
 pub const RESOLVED_ASSET: &str = "$asset";
 /// プリセットの中身（取引の外で名前から読んで `applyPreset` に書き足す＝MV-0017 決定5）。
 pub const RESOLVED_PRESET: &str = "$preset";
+/// 拍の解析の結果（取引の外で解析して `beatsToMarkers` に書き足す＝MV-0021 決定1）。`{ beats, downbeats, sections }`（素材の秒）。
+pub const RESOLVED_BEATS: &str = "$beats";
 
 /// 新しく発行した ID（何番目の操作が、何を作ったか）。
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +373,131 @@ pub fn apply_ops_warn(
                         l.name
                     ));
                 }
+            }
+            "addMarker" => {
+                // マーカーを打つ（MV-0021 決定2）
+                let comp_id = comp_id_or_main(doc, op.get("compositionId"));
+                let ci = find_comp(doc, &comp_id).ok_or_else(|| fail(comp_missing(&comp_id)))?;
+                let id = match op.get("id").and_then(Value::as_str) {
+                    Some(g) if mv_core::id::is_valid_id(IdKind::Marker, g) => g.to_string(),
+                    Some(g) => {
+                        return Err(fail(format!(
+                            "マーカーの ID（{g}）の形が違います。newIds（kind: marker）で発行してください。"
+                        )))
+                    }
+                    None => new_id(IdKind::Marker),
+                };
+                if find_marker(doc, &id).is_some() {
+                    return Err(fail(format!("マーカーの ID（{id}）はもう使われています。")));
+                }
+                let mut m = json!({ "id": id, "frame": op["frame"], "kind": op["kind"] });
+                for k in ["label", "durationFrames", "color"] {
+                    if let Some(v) = op.get(k) {
+                        m[k] = v.clone();
+                    }
+                }
+                push_marker(doc, ci, m);
+                created.push(Created {
+                    index,
+                    kind: "marker",
+                    id,
+                });
+            }
+            "updateMarker" => {
+                let id = str_arg(op, "markerId");
+                let (ci, mi) = find_marker(doc, id).ok_or_else(|| fail(marker_missing(id)))?;
+                let patch = op.get("patch").cloned().unwrap_or(Value::Null);
+                forbid_keys(&patch, &["id"], "マーカーの ID は変えられません。").map_err(&fail)?;
+                merge_patch(&mut doc["compositions"][ci]["markers"][mi], &patch);
+                sort_markers(doc, ci);
+            }
+            "removeMarkers" => {
+                let ids: Vec<String> = op["markerIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                for id in &ids {
+                    find_marker(doc, id).ok_or_else(|| fail(marker_missing(id)))?;
+                }
+                for c in compositions_mut(doc) {
+                    if let Some(ms) = c["markers"].as_array_mut() {
+                        ms.retain(|m| !ids.iter().any(|id| m["id"].as_str() == Some(id)));
+                    }
+                }
+            }
+            "beatsToMarkers" => {
+                // 拍・小節・区切りの候補をコンポジションのマーカーに（MV-0021 決定1）。解析は取引の外で済んでいる
+                let id = str_arg(op, "layerId");
+                let (ci, _) = find_layer(doc, id).ok_or_else(|| fail(layer_missing(id)))?;
+                let beats = op.get(RESOLVED_BEATS).cloned().ok_or_else(|| {
+                    fail("拍の解析の結果がありません（すたりおMV の不具合）。".into())
+                })?;
+                let (c, l) = timed_layer(&doc["compositions"][ci], id).map_err(&fail)?;
+                let secs = |k: &str| -> Vec<f64> {
+                    beats[k]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_f64)
+                        .collect()
+                };
+                let frames = |v: &[f64]| -> Result<Vec<i64>, String> {
+                    let mut out = Vec::new();
+                    for s in v {
+                        if let Some(f) = frame_of_source_sec(&c, &l, *s)? {
+                            out.push(f);
+                        }
+                    }
+                    Ok(out)
+                };
+                let beat_frames = frames(&secs("beats")).map_err(&fail)?;
+                let bar_frames = frames(&secs("downbeats")).map_err(&fail)?;
+                let section_frames = frames(&secs("sections")).map_err(&fail)?;
+                if op.get("replace").and_then(Value::as_bool) != Some(false) {
+                    if let Some(ms) = doc["compositions"][ci]["markers"].as_array_mut() {
+                        ms.retain(|m| m["kind"] != "beat" && m["kind"] != "bar");
+                    }
+                }
+                // 小節の頭は「小節」だけ（同じフレームに拍は重ねない）・番号は 1 から
+                for f in beat_frames.iter().filter(|f| !bar_frames.contains(f)) {
+                    push_marker(
+                        doc,
+                        ci,
+                        json!({ "id": new_id(IdKind::Marker), "frame": f, "kind": "beat" }),
+                    );
+                }
+                for (n, f) in bar_frames.iter().enumerate() {
+                    push_marker(
+                        doc,
+                        ci,
+                        json!({ "id": new_id(IdKind::Marker), "frame": f, "kind": "bar", "label": (n + 1).to_string() }),
+                    );
+                }
+                if op.get("sections").and_then(Value::as_bool) != Some(false) {
+                    for f in section_frames {
+                        let dup = doc["compositions"][ci]["markers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|m| m["kind"] == "section" && m["frame"].as_i64() == Some(f));
+                        if !dup {
+                            push_marker(
+                                doc,
+                                ci,
+                                json!({ "id": new_id(IdKind::Marker), "frame": f, "kind": "section" }),
+                            );
+                        }
+                    }
+                }
+                if beat_frames.is_empty() {
+                    warnings.push(format!(
+                        "「{}」の見える範囲に拍がありませんでした（無音・とても静か・見える範囲が短い）。マーカーは置いていません。",
+                        l.name
+                    ));
+                }
+                sort_markers(doc, ci);
             }
             "applyPreset" => {
                 // 動きのプリセットを今の時刻から当てる（MV-0017 決定3）。中身は取引の外で読んである
@@ -844,6 +975,70 @@ fn str_arg<'a>(op: &'a Value, key: &str) -> &'a str {
 
 fn layer_missing(id: &str) -> String {
     format!("レイヤー {id} が見つかりません。inspect で ID を確かめてください。")
+}
+
+fn marker_missing(id: &str) -> String {
+    format!("マーカー {id} が見つかりません。inspect（compositionId）で ID を確かめてください。")
+}
+
+/// マーカーの場所（コンポジションの番号・並びの番号）。
+fn find_marker(doc: &Value, id: &str) -> Option<(usize, usize)> {
+    for (ci, c) in doc["compositions"].as_array()?.iter().enumerate() {
+        if let Some(mi) = c["markers"]
+            .as_array()
+            .and_then(|ms| ms.iter().position(|m| m["id"].as_str() == Some(id)))
+        {
+            return Some((ci, mi));
+        }
+    }
+    None
+}
+
+fn push_marker(doc: &mut Value, ci: usize, m: Value) {
+    let c = &mut doc["compositions"][ci];
+    if !c["markers"].is_array() {
+        c["markers"] = json!([]);
+    }
+    c["markers"]
+        .as_array_mut()
+        .expect("直前で並びにした")
+        .push(m);
+    sort_markers(doc, ci);
+}
+
+/// マーカーをフレームの順に（同じフレームは入れた順）。
+fn sort_markers(doc: &mut Value, ci: usize) {
+    if let Some(ms) = doc["compositions"][ci]["markers"].as_array_mut() {
+        ms.sort_by_key(|m| m["frame"].as_i64().unwrap_or(0));
+    }
+}
+
+/// 素材の秒 `s` を見せるコンポジションのフレーム（見える範囲の中・速度とタイムリマップも＝`source_sec` が `s` をまたぐコマのうち近い方）。無ければ None。
+pub fn frame_of_source_sec(
+    c: &mv_core::model::Composition,
+    l: &mv_core::model::Layer,
+    s: f64,
+) -> Result<Option<i64>, String> {
+    let at = |f: i64| {
+        mv_core::eval::source_sec(c, l, f as f64)
+            .map_err(|e| format!("「{}」の素材の時刻を求められません（{e:?}）。", l.name))
+    };
+    let mut prev = at(l.in_frame)?;
+    if (prev - s).abs() < 1e-9 {
+        return Ok(Some(l.in_frame));
+    }
+    for f in l.in_frame + 1..l.out_frame {
+        let cur = at(f)?;
+        if (prev - s) * (cur - s) <= 0.0 {
+            return Ok(Some(if (prev - s).abs() <= (cur - s).abs() {
+                f - 1
+            } else {
+                f
+            }));
+        }
+        prev = cur;
+    }
+    Ok(None)
 }
 
 fn comp_missing(id: &str) -> String {

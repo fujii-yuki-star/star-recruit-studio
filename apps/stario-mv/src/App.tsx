@@ -42,6 +42,11 @@ import { PreviewOverlay } from "./edit/PreviewOverlay";
 import { AssetsPanel } from "./edit/AssetsPanel";
 import { PresetsPanel } from "./edit/PresetsPanel";
 import { applyPresetOps, presetSource } from "./edit/presets";
+import {
+  addMarkerOp,
+  beatsToMarkersOp,
+  canBeatsToMarkers,
+} from "./edit/markers";
 import { editApi, presetApi, type PresetInfo } from "./edit/api";
 import type { Asset } from "./edit/types";
 import type { Op } from "./edit/types";
@@ -642,6 +647,25 @@ export function App(): React.JSX.Element {
             title="カメラ（3D のレイヤーを写す・目標点を見る）を、いちばん手前に足す＝足した直後は今の見え方と同じ"
           >
             カメラを足す
+          </button>
+          <button
+            type="button"
+            disabled={!editComp}
+            onClick={() => editComp && commit([addMarkerOp(editComp, frame)])}
+            title="今の時刻にマーカーを打つ（*）＝ダブルクリックで名前と種類を直す"
+          >
+            マーカーを打つ
+          </button>
+          <button
+            type="button"
+            disabled={!canBeatsToMarkers(selectedLayer)}
+            onClick={() => {
+              const op = selectedLayer && beatsToMarkersOp(selectedLayer);
+              if (op) void commit([op]);
+            }}
+            title="選んだ音のレイヤーの拍・小節・区切りの候補をマーカーにする（今の拍・小節のマーカーは置き換える）"
+          >
+            拍をマーカーに
           </button>
           <button
             type="button"
