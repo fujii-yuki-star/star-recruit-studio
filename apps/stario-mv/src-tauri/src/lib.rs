@@ -238,6 +238,63 @@ async fn edit_recover(dir: String) -> Result<String, String> {
     mv_ops::recover_from_history(Path::new(&dir)).map_err(|e| e.message)
 }
 
+/// 動きのプリセットの一覧（MV-0017 決定6）＝外部 AI の `listPresets` と同じ中身（`full`）。
+#[tauri::command]
+async fn preset_list(editor: tauri::State<'_, Editor>) -> Result<Value, String> {
+    let mut engine = editor
+        .0
+        .lock()
+        .map_err(|_| "編集の口が止まっています。アプリを起動し直してください。".to_string())?;
+    engine
+        .call("listPresets", &json!({ "full": true }))
+        .map(|o| o.json)
+        .map_err(|e| e.message)
+}
+
+/// 動きのプリセットを保存する（MV-0017 決定6）＝外部 AI の `savePreset` と同じ道。基準は今の時刻。
+#[tauri::command]
+async fn preset_save(
+    dir: String,
+    layer_id: String,
+    properties: Vec<String>,
+    name: String,
+    reference_frame: i64,
+    overwrite: bool,
+    editor: tauri::State<'_, Editor>,
+) -> Result<Value, String> {
+    let mut engine = editor
+        .0
+        .lock()
+        .map_err(|_| "編集の口が止まっています。アプリを起動し直してください。".to_string())?;
+    engine
+        .call(
+            "savePreset",
+            &json!({
+                "project": dir, "layerId": layer_id, "properties": properties, "name": name,
+                "referenceFrame": reference_frame, "overwrite": overwrite,
+            }),
+        )
+        .map(|o| o.json)
+        .map_err(|e| e.message)
+}
+
+/// 自分で保存した動きのプリセットを消す（ごみ箱へ＝ADR-0074 C-4）。同梱のものは消せない。
+#[tauri::command]
+async fn preset_delete(name: String) -> Result<(), String> {
+    let e = mv_ops::preset::find(&mv_ops::settings::config_dir(), &name)?;
+    let Some(file) = e.file.filter(|_| !e.builtin) else {
+        return Err(format!(
+            "「{name}」は同梱の動きのプリセットなので消せません。"
+        ));
+    };
+    trash::delete(&file).map_err(|err| {
+        format!(
+            "「{name}」をごみ箱へ移せませんでした（{}・{err}）。",
+            file.display()
+        )
+    })
+}
+
 /// 掴んで動かしている途中の編集を、プレビューに試しとして渡す（保存しない）。`ops` が無ければやめる。
 #[tauri::command]
 fn edit_trial(ops: Option<Vec<Value>>, tx: tauri::State<PreviewTx>) -> Result<(), String> {
@@ -345,7 +402,10 @@ pub fn run() {
             edit_undo,
             edit_redo,
             edit_history,
-            edit_recover
+            edit_recover,
+            preset_list,
+            preset_save,
+            preset_delete
         ])
         .run(tauri::generate_context!())
         .expect("すたりおMV を起動できませんでした");

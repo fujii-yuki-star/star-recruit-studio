@@ -410,6 +410,7 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                 className="tl-row tl-prop"
                 style={{ top: RULER_H + ri * ROW_H, height: ROW_H }}
                 data-testid={`prop-row-${l.id}-${row.path}`}
+                data-layer-id={l.id}
               >
                 <div
                   className="tl-name tl-prop-name"
@@ -455,6 +456,7 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
               className={`tl-row${isSel ? " selected" : ""}${dropTarget ? " drop" : ""}`}
               style={{ top: RULER_H + ri * ROW_H, height: ROW_H }}
               data-testid={`row-${l.id}`}
+              data-layer-id={l.id}
             >
               <div
                 className="tl-name"

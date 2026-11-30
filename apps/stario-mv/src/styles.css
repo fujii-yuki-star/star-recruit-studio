@@ -698,3 +698,66 @@ input:focus-visible {
   cursor: move;
 }
 
+/* 動きのプリセット（MV-0017 ⑧-2）＝素材の一覧の下・同じ並び方 */
+.presets-panel {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.presets {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.presets li {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-rows: auto auto;
+  column-gap: 6px;
+  padding: 4px 2px;
+  border-bottom: 1px solid var(--line);
+  cursor: grab;
+}
+.presets .kind {
+  color: var(--muted);
+  font-size: 11px;
+}
+.preset-actions {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: center;
+  display: flex;
+  gap: 4px;
+}
+.preset-actions button {
+  height: 22px;
+  padding: 0 8px;
+}
+.preset-search {
+  width: 100%;
+  margin: 6px 0;
+  box-sizing: border-box;
+}
+.preset-save {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 6px 0;
+}
+.preset-save input {
+  flex: 1;
+  min-width: 0;
+}
+.preset-msg {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.preset-msg.warn {
+  color: var(--warn, #c0392b);
+}
+.preset-hint {
+  flex-basis: 100%;
+  font-size: 11px;
+}
