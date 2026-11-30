@@ -1,0 +1,15 @@
+[package]
+name = "mv-audio"
+version = "0.0.1"
+description = "すたりおMV の音の解析（波形・スペクトラム・拍とテンポ＝MV-0020）。"
+edition = "2021"
+publish = false
+
+[dependencies]
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile = "3"
+mv-export = { path = "../mv-export" }

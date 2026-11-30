@@ -9,6 +9,7 @@ publish = false
 mv-core = { path = "../mv-core" }
 mv-render = { path = "../mv-render" }
 mv-export = { path = "../mv-export" }
+mv-audio = { path = "../mv-audio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jsonschema = { version = "0.33", default-features = false }

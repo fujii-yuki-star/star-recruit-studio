@@ -75,6 +75,7 @@ pub const HANDLED: &[&str] = &[
     "exportVideo",
     "listPresets",
     "savePreset",
+    "analyzeAudio",
 ];
 
 /// 操作が失敗した理由。`code` は AI が見分けるための短い名前。
@@ -194,6 +195,7 @@ impl Ops {
             "exportVideo" => self.export_video(args),
             "listPresets" => list_presets(args),
             "savePreset" => self.save_preset(args),
+            "analyzeAudio" => self.analyze_audio(args),
             _ => Err(OpError::new(
                 "notImplemented",
                 format!("操作「{name}」は一覧にあるのに中身がありません（すたりおMV の不具合）。"),
@@ -591,6 +593,86 @@ impl Ops {
             key: entry.label,
             "history": history_json(&dir),
         })))
+    }
+
+    /// 音を調べる（MV-0020 決定5）。動画は変えない（解析の結果は cache/ に置く）。
+    fn analyze_audio(&mut self, args: &Value) -> Result<Output, OpError> {
+        let dir = self.project_dir(args)?;
+        let (doc, _) = read_doc(&dir)?;
+        let project: Project = serde_json::from_value(doc).map_err(|e| {
+            OpError::new(
+                "invalidProject",
+                format!("動画の形が読めません（{e}）。validate で直してください。"),
+            )
+        })?;
+        let id = args["assetId"].as_str().unwrap_or_default();
+        let asset = project.assets.iter().find(|a| a.id == id).ok_or_else(|| {
+            OpError::new(
+                "notFound",
+                format!("素材 {id} が見つかりません。inspect で素材の ID を確かめてください。"),
+            )
+        })?;
+        use mv_core::model::{AssetKind, AssetSource};
+        if !matches!(asset.kind, AssetKind::Audio | AssetKind::Video) {
+            return Err(OpError::new(
+                "invalidArguments",
+                format!(
+                    "「{}」は音の素材ではありません（音か映像の素材を選んでください）。",
+                    asset.name
+                ),
+            ));
+        }
+        let path = match &asset.source {
+            AssetSource::Copied { path } => dir.join(path),
+            AssetSource::Referenced { absolute_path } => PathBuf::from(absolute_path),
+        };
+        let ffmpeg = mv_export::locate_ffmpeg(self.settings.ffmpeg.as_deref(), &[])
+            .map_err(|e| OpError::new("settings", e.to_string()))?;
+        let (f, cached) = mv_audio::load_or_analyze(&ffmpeg, &dir, &path, asset.sha256.as_deref())
+            .map_err(|m| OpError::new("analyze", m))?;
+        let opt = mv_audio::BeatOptions {
+            beats_per_bar: args
+                .get("beatsPerBar")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(4),
+            bpm: args.get("bpm").and_then(Value::as_f64),
+            first_beat_sec: args.get("firstBeatSec").and_then(Value::as_f64),
+        };
+        let b = mv_audio::beats(&f, &opt);
+        let r = |x: f64, k: f64| (x * k).round() / k;
+        let secs = |v: &[f64]| v.iter().map(|t| r(*t, 10000.0)).collect::<Vec<_>>();
+        let summary = |i: usize| {
+            let v: Vec<f64> = f.bands3.iter().map(|row| mv_audio::level(row[i])).collect();
+            let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let max = v.iter().copied().fold(0.0, f64::max);
+            json!({ "mean": r(mean, 1000.0), "max": r(max, 1000.0) })
+        };
+        let mut out = json!({
+            "assetId": id,
+            "durationSec": r(f.duration_sec, 1000.0),
+            "bpm": b.bpm.map(|v| r(v, 100.0)),
+            "beats": secs(&b.beats),
+            "downbeats": secs(&b.downbeats),
+            "beatsPerBar": opt.beats_per_bar,
+            "bands": { "low": summary(0), "mid": summary(1), "high": summary(2) },
+            "cached": cached,
+            "note": "時刻は素材の秒。拍が外れていれば beatsPerBar・bpm・firstBeatSec で直すか、マーカーにしてから手で直す。",
+        });
+        if args.get("detail").and_then(Value::as_bool) == Some(true) {
+            out["detail"] = json!({
+                "wavePerSec": mv_audio::WAVE_PER_SEC,
+                "wavePeak": f.wave_peak,
+                "waveRms": f.wave_rms,
+                "hopSec": f.hop_sec,
+                "bands3": f.bands3,
+                "bands24": f.bands24,
+            });
+        }
+        if b.bpm.is_none() {
+            out["warning"] = json!("音の立ち上がりが見つからず、拍を求められませんでした（無音か、とても静かな素材です）。");
+        }
+        Ok(Output::ok(out))
     }
 
     /// 動きのプリセットを保存する（MV-0017 決定5）。動画は読むだけ（変えない）。
