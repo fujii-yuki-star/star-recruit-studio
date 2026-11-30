@@ -24,6 +24,9 @@ export function PreviewOverlay(props: {
   onSelect: (id: string | null) => void;
   onTrial: (ops: Op[] | null) => void;
   onCommit: (ops: Op[]) => unknown;
+  /** 動きのプリセットを運んでいる（離した所のレイヤーに当てる＝MV-0017 決定6）。 */
+  presetDragging?: boolean;
+  onDropPreset?: (layerId: string) => void;
 }): React.JSX.Element | null {
   const { panel, layers, selectedId, frame, playing, docKey } = props;
   const [bounds, setBounds] = useState<Bounds | null>(null);
@@ -132,6 +135,15 @@ export function PreviewOverlay(props: {
     props.onTrial(s.ops.length > 0 ? s.ops : null);
   };
 
+  // 運んできた動きのプリセットを、離した所のいちばん手前のレイヤーに当てる（錠のかかったものは選ばない）
+  const dropPreset = (e: React.PointerEvent): boolean => {
+    const r = rect();
+    if (!props.presetDragging || !r || !bounds) return false;
+    const id = pickLayerAt(bounds, [e.clientX - r.left, e.clientY - r.top], r.left, r.top, dpr, locked);
+    if (id) props.onDropPreset?.(id);
+    return true;
+  };
+
   const onUp = (): void => {
     const s = start.current;
     const g = pathGrab.current;
@@ -172,7 +184,9 @@ export function PreviewOverlay(props: {
       data-testid="preview-overlay"
       onPointerDown={onDown}
       onPointerMove={onMove}
-      onPointerUp={onUp}
+      onPointerUp={(e) => {
+        if (!dropPreset(e)) onUp();
+      }}
       onPointerCancel={onUp}
     >
       {path && (

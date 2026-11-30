@@ -41,3 +41,22 @@ export const editApi = {
   /** レイヤーの動かせる値の、そのフレームでの値（描画の核と同じ計算）。`{ "/transform/position": [x, y], … }`。 */
   eval: (layer: Layer, frame: number): Promise<Record<string, AnimValue>> => invoke("edit_eval", { layer, frame }),
 };
+
+/** 動きのプリセットの一覧の1つ（`listPresets` の `presets[]`・MV-0017）。 */
+export interface PresetInfo {
+  name: string;
+  description: string | null;
+  builtin: boolean;
+  durationSec: number;
+  properties: { path: string; relative: boolean; kind: "keyframes" | "expression" }[];
+}
+
+/** 動きのプリセットの口（MV-0017 決定6）＝外部 AI の `listPresets`・`savePreset` と同じ道。当てるのは取引（`applyPreset`）。 */
+export const presetApi = {
+  list: (): Promise<{ presets: PresetInfo[]; broken: { file: string; message: string }[] }> => invoke("preset_list"),
+  /** 失敗したら理由の文で失敗する（同じ名前・同梱の名前・固定値だけ など）。 */
+  save: (dir: string, layerId: string, properties: string[], name: string, referenceFrame: number, overwrite: boolean): Promise<unknown> =>
+    invoke("preset_save", { dir, layerId, properties, name, referenceFrame, overwrite }),
+  /** 自分で保存したものをごみ箱へ。 */
+  remove: (name: string): Promise<void> => invoke("preset_delete", { name }),
+};

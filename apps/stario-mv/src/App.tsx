@@ -1,12 +1,28 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { previewApi, type PreviewStatus, type ProjectSummary } from "./preview/api";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  previewApi,
+  type PreviewStatus,
+  type ProjectSummary,
+} from "./preview/api";
 import { formatFps, formatTimecode } from "./preview/timecode";
 import { Timeline } from "./edit/Timeline";
 import { Splitter } from "./edit/Splitter";
 import { usePaneSizes } from "./edit/layout";
 import { useEditor } from "./edit/useEditor";
 import { editKey, editOps } from "./edit/editKeys";
-import { compBlurOp, precomposeOp, sequenceOps, toggleTimeRemapOps } from "./edit/layerOps";
+import {
+  compBlurOp,
+  precomposeOp,
+  sequenceOps,
+  toggleTimeRemapOps,
+} from "./edit/layerOps";
 import {
   adjacentKeyFrame,
   easeOps,
@@ -23,7 +39,9 @@ import type { GraphMode } from "./edit/GraphView";
 import { PropsPanel } from "./edit/PropsPanel";
 import { PreviewOverlay } from "./edit/PreviewOverlay";
 import { AssetsPanel } from "./edit/AssetsPanel";
-import { editApi } from "./edit/api";
+import { PresetsPanel } from "./edit/PresetsPanel";
+import { applyPresetOps, presetSource } from "./edit/presets";
+import { editApi, presetApi, type PresetInfo } from "./edit/api";
 import type { Asset } from "./edit/types";
 import type { Op } from "./edit/types";
 import "./styles.css";
@@ -51,16 +69,46 @@ export function App(): React.JSX.Element {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [anchor, setAnchor] = useState<string | null>(null);
   // レイヤー＋キーフレームの画面（MV-0014）＝開いているレイヤー・選んだキー（画面の好み＝保存しない）
-  const [revealed, setRevealed] = useState<ReadonlyMap<string, Reveal>>(new Map());
+  const [revealed, setRevealed] = useState<ReadonlyMap<string, Reveal>>(
+    new Map(),
+  );
   const [keyIds, setKeyIds] = useState<string[]>([]);
   // イージングのグラフ（MV-0015）＝出すか・値か速さか・出す値（最後に押した値の行）
   const [graphOn, setGraphOn] = useState(false);
   const [graphMode, setGraphMode] = useState<GraphMode>("value");
-  const [graphTarget, setGraphTarget] = useState<{ layerId: string; path: KeyPath } | null>(null);
+  const [graphTarget, setGraphTarget] = useState<{
+    layerId: string;
+    path: KeyPath;
+  } | null>(null);
   // 吸着は既定で入（Premiere の型・MV-0008 決定4）
   const [snapping, setSnapping] = useState(true);
   // 素材の一覧から運んでいる素材（タイムラインへ落とすと置く＝MV-0008 決定4・7）
   const [dragAsset, setDragAsset] = useState<Asset | null>(null);
+  // 動きのプリセット（MV-0017 ⑧-2）＝一覧・運んでいる名前・知らせ
+  const [presets, setPresets] = useState<PresetInfo[]>([]);
+  const [dragPreset, setDragPreset] = useState<string | null>(null);
+  const [presetMsg, setPresetMsg] = useState<{
+    text: string;
+    warn: boolean;
+  } | null>(null);
+  // 読めないプリセットのファイル（操作の知らせとは別に出し続ける）
+  const [presetBroken, setPresetBroken] = useState<string | null>(null);
+  const loadPresets = useCallback(() => {
+    void presetApi.list().then(
+      (r) => {
+        // ⚠️ 答えが空でも落ちない（一覧が無いだけ）
+        const broken = r?.broken ?? [];
+        setPresets(r?.presets ?? []);
+        setPresetBroken(
+          broken.length > 0
+            ? `読めない動きのプリセットがあります（直すか消してください）：${broken.map((x) => `${x.file}（${x.message}）`).join("／")}`
+            : null,
+        );
+      },
+      (e) => setPresetMsg({ text: String(e), warn: true }),
+    );
+  }, []);
+  useEffect(loadPresets, [loadPresets]);
   useEffect(() => {
     if (!dragAsset) return;
     // ⚠️ 落とす先がタイムラインでなくても、離したら運ぶのをやめる（タイムラインの受け取りのあとに来る）
@@ -72,10 +120,14 @@ export function App(): React.JSX.Element {
   const comp = project?.compositions.find((c) => c.id === compId) ?? null;
   const frame = status?.compositionId === compId ? status.frame : 0;
   const playing = status?.playing ?? false;
-  const editComp = editor.doc?.project.compositions.find((c) => c.id === compId) ?? null;
+  const editComp =
+    editor.doc?.project.compositions.find((c) => c.id === compId) ?? null;
   // 消えたレイヤーを選んだままにしない
   const selected = useMemo(
-    () => new Set(selectedIds.filter((id) => editComp?.layers.some((l) => l.id === id))),
+    () =>
+      new Set(
+        selectedIds.filter((id) => editComp?.layers.some((l) => l.id === id)),
+      ),
     [selectedIds, editComp],
   );
   // 消えた・動いたキーを選んだままにしない
@@ -83,12 +135,60 @@ export function App(): React.JSX.Element {
     () => (editComp ? liveKeys(editComp, keyIds) : []),
     [keyIds, editComp],
   );
-  const selectedKeyIds = useMemo(() => new Set(selectedKeys.map(keyId)), [selectedKeys]);
-  const selectedLayer = selected.size === 1 ? (editComp?.layers.find((l) => selected.has(l.id)) ?? null) : null;
+  const selectedKeyIds = useMemo(
+    () => new Set(selectedKeys.map(keyId)),
+    [selectedKeys],
+  );
+  const selectedLayer =
+    selected.size === 1
+      ? (editComp?.layers.find((l) => selected.has(l.id)) ?? null)
+      : null;
   const { commit: editCommit, refresh: editRefresh } = editor;
   const commit = useCallback(
-    (ops: Op[]): Promise<boolean> => (ops.length > 0 ? editCommit(ops) : Promise.resolve(false)),
+    (ops: Op[]): Promise<boolean> =>
+      ops.length > 0 ? editCommit(ops) : Promise.resolve(false),
     [editCommit],
+  );
+
+  // 動きのプリセットを当てる（今の時刻から・選んだレイヤー or 運んだ先のレイヤー＝MV-0017 決定6）
+  const applyPreset = useCallback(
+    (name: string, ids: ReadonlySet<string>) => {
+      if (!editComp) return;
+      void commit(applyPresetOps(editComp, ids, name, frame));
+    },
+    [editComp, commit, frame],
+  );
+  useEffect(() => {
+    if (!dragPreset) return;
+    // タイムラインの行（値の行も）に落とした＝そのレイヤーに当てる。プレビューへ落としたときは欄が受け取る。どこでも離したら運ぶのをやめる
+    const up = (e: PointerEvent): void => {
+      const row = (e.target as Element | null)?.closest?.("[data-layer-id]");
+      const id = row?.getAttribute("data-layer-id");
+      if (id) applyPreset(dragPreset, new Set([id]));
+      setDragPreset(null);
+    };
+    window.addEventListener("pointerup", up);
+    return () => window.removeEventListener("pointerup", up);
+  }, [dragPreset, applyPreset]);
+  const savePreset = useCallback(
+    (name: string, overwrite: boolean) => {
+      if (!editComp || !project) return;
+      const src = presetSource(editComp, selectedKeys, selected);
+      if ("error" in src) {
+        setPresetMsg({ text: src.error, warn: true });
+        return;
+      }
+      void presetApi
+        .save(project.dir, src.layerId, src.paths, name, frame, overwrite)
+        .then(
+          () => {
+            setPresetMsg({ text: `「${name}」を保存しました。`, warn: false });
+            loadPresets();
+          },
+          (e) => setPresetMsg({ text: String(e), warn: true }),
+        );
+    },
+    [editComp, project, selectedKeys, selected, frame, loadPresets],
   );
 
   // 開こうとした動画のフォルダ（開けなかったとき、履歴から開き直すため）
@@ -120,7 +220,9 @@ export function App(): React.JSX.Element {
       previewApi.onNotice(setNotice),
       previewApi.onProjectChanged((s) => {
         setProject(s);
-        setCompId((id) => (s.compositions.some((c) => c.id === id) ? id : s.mainCompositionId));
+        setCompId((id) =>
+          s.compositions.some((c) => c.id === id) ? id : s.mainCompositionId,
+        );
         void refreshRef.current();
       }),
     ];
@@ -139,10 +241,16 @@ export function App(): React.JSX.Element {
     const send = (): void => {
       const r = el.getBoundingClientRect();
       const k = window.devicePixelRatio || 1;
-      void previewApi.setRect({ x: r.left * k, y: r.top * k, w: r.width * k, h: r.height * k });
+      void previewApi.setRect({
+        x: r.left * k,
+        y: r.top * k,
+        w: r.width * k,
+        h: r.height * k,
+      });
     };
     send();
-    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(send);
+    const ro =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(send);
     ro?.observe(el);
     window.addEventListener("resize", send);
     return () => {
@@ -164,38 +272,52 @@ export function App(): React.JSX.Element {
       if (!comp) return;
       const t = e.target as HTMLElement | null;
       // ⚠️ 文字を打っている欄では、欄の取り消し（Ctrl+Z）などを奪わない
-      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA") && e.key !== " ") return;
+      if (
+        t &&
+        (t.tagName === "INPUT" ||
+          t.tagName === "SELECT" ||
+          t.tagName === "TEXTAREA") &&
+        e.key !== " "
+      )
+        return;
       const edit = editKey(e);
       if (edit) {
         if (!editComp) return;
         e.preventDefault();
-        if (edit === "selectAll") setSelectedIds(editComp.layers.map((l) => l.id));
+        if (edit === "selectAll")
+          setSelectedIds(editComp.layers.map((l) => l.id));
         else if (edit === "snap") setSnapping((v) => !v);
         else if (edit === "undo") void editor.undo();
         else if (edit === "precompose") {
           const op = precomposeOp(editComp, selected, "入れ子");
           if (op) void commit([op]);
-        }
-        else if (edit === "timeRemap") {
+        } else if (edit === "timeRemap") {
           const ops = toggleTimeRemapOps(editComp, selected);
           if (ops.length > 0) void commit(ops);
-        }
-        else if (edit === "graph") setGraphOn((v) => !v);
-        else if (edit === "reveal") setRevealed((r) => revealAnimated(r, editComp, selected));
-        else if (edit === "hold") void commit(toggleHoldOps(editComp, selectedKeys));
-        else if (edit === "easeBoth") void commit(easeOps(editComp, selectedKeys, "both"));
-        else if (edit === "easeIn") void commit(easeOps(editComp, selectedKeys, "in"));
-        else if (edit === "easeOut") void commit(easeOps(editComp, selectedKeys, "out"));
+        } else if (edit === "graph") setGraphOn((v) => !v);
+        else if (edit === "reveal")
+          setRevealed((r) => revealAnimated(r, editComp, selected));
+        else if (edit === "hold")
+          void commit(toggleHoldOps(editComp, selectedKeys));
+        else if (edit === "easeBoth")
+          void commit(easeOps(editComp, selectedKeys, "both"));
+        else if (edit === "easeIn")
+          void commit(easeOps(editComp, selectedKeys, "in"));
+        else if (edit === "easeOut")
+          void commit(easeOps(editComp, selectedKeys, "out"));
         else if (edit === "prevKey" || edit === "nextKey") {
-          const f = adjacentKeyFrame(editComp, selected, frame, edit === "prevKey" ? -1 : 1);
+          const f = adjacentKeyFrame(
+            editComp,
+            selected,
+            frame,
+            edit === "prevKey" ? -1 : 1,
+          );
           if (f != null) void previewApi.seek(f);
-        }
-        else if (edit === "remove" && selectedKeys.length > 0) {
+        } else if (edit === "remove" && selectedKeys.length > 0) {
           // キーが選ばれていれば、レイヤーより先にキーを消す（MV-0014 決定2）
           void commit(removeKeysOps(editComp, selectedKeys));
           setKeyIds([]);
-        }
-        else if (edit === "redo") void editor.redo();
+        } else if (edit === "redo") void editor.redo();
         else commit(editOps(edit, editComp, selected, frame));
         return;
       }
@@ -217,7 +339,16 @@ export function App(): React.JSX.Element {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [comp, togglePlay, editComp, selected, selectedKeys, frame, commit, editor]);
+  }, [
+    comp,
+    togglePlay,
+    editComp,
+    selected,
+    selectedKeys,
+    frame,
+    commit,
+    editor,
+  ]);
 
   // 入れ子の中を開く（MV-0011 決定5）＝上のコンポジションの選択を切り替える
   const openComposition = (id: string): void => {
@@ -232,7 +363,10 @@ export function App(): React.JSX.Element {
   };
 
   return (
-    <div className="app" style={{ gridTemplateRows: `40px 1fr 5px ${sizes.bottom}px 48px` }}>
+    <div
+      className="app"
+      style={{ gridTemplateRows: `40px 1fr 5px ${sizes.bottom}px 48px` }}
+    >
       <header className="bar top">
         <h1>{APP_TITLE}</h1>
         <button type="button" onClick={() => void pick()}>
@@ -260,7 +394,12 @@ export function App(): React.JSX.Element {
         )}
       </header>
 
-      <main className="stage" style={{ gridTemplateColumns: `${sizes.left}px 5px 1fr 5px ${sizes.right}px` }}>
+      <main
+        className="stage"
+        style={{
+          gridTemplateColumns: `${sizes.left}px 5px 1fr 5px ${sizes.right}px`,
+        }}
+      >
         <aside className="pane" aria-label="素材の一覧">
           <AssetsPanel
             assets={editor.doc?.project.assets ?? []}
@@ -268,11 +407,40 @@ export function App(): React.JSX.Element {
             onImport={() => {
               void editApi.pickAssets().then((paths) => {
                 // ⚠️ commit も空の取引は送らない（二重の守り＝ここを外しても同じ結果・変異チェックで確かめた）
-                if (paths.length > 0) void commit(paths.map((path) => ({ op: "importAsset", path, mode: "copy" })));
+                if (paths.length > 0)
+                  void commit(
+                    paths.map((path) => ({
+                      op: "importAsset",
+                      path,
+                      mode: "copy",
+                    })),
+                  );
               });
             }}
             onDragStart={setDragAsset}
             onPlace={(a) => void commit([placeAssetOp(a, frame, compId)])}
+          />
+          <PresetsPanel
+            presets={presets}
+            disabled={!editComp}
+            canApply={!!editComp && selected.size > 0}
+            message={presetMsg}
+            broken={presetBroken}
+            onApply={(name) => applyPreset(name, selected)}
+            onDragStart={setDragPreset}
+            onSave={savePreset}
+            onDelete={(name) =>
+              void presetApi.remove(name).then(
+                () => {
+                  setPresetMsg({
+                    text: `「${name}」をごみ箱へ移しました。`,
+                    warn: false,
+                  });
+                  loadPresets();
+                },
+                (e) => setPresetMsg({ text: String(e), warn: true }),
+              )
+            }
           />
         </aside>
         <Splitter
@@ -297,10 +465,16 @@ export function App(): React.JSX.Element {
               }}
               onTrial={editor.trial}
               onCommit={commit}
+              presetDragging={dragPreset != null}
+              onDropPreset={(id) =>
+                dragPreset && applyPreset(dragPreset, new Set([id]))
+              }
             />
           )}
           {!project && !openError && (
-            <p className="hint">「動画を開く…」で、project.json のあるフォルダを選んでください。</p>
+            <p className="hint">
+              「動画を開く…」で、project.json のあるフォルダを選んでください。
+            </p>
           )}
           {openError && (
             <div className="notice" role="alert">
@@ -395,7 +569,11 @@ export function App(): React.JSX.Element {
             type="button"
             disabled={!editor.history.undo}
             onClick={() => void editor.undo()}
-            title={editor.history.undo ? `元に戻す（Ctrl+Z）：${editor.history.undo}` : "元に戻せる操作はありません"}
+            title={
+              editor.history.undo
+                ? `元に戻す（Ctrl+Z）：${editor.history.undo}`
+                : "元に戻せる操作はありません"
+            }
           >
             元に戻す
           </button>
@@ -403,7 +581,11 @@ export function App(): React.JSX.Element {
             type="button"
             disabled={!editor.history.redo}
             onClick={() => void editor.redo()}
-            title={editor.history.redo ? `やり直す（Ctrl+Shift+Z）：${editor.history.redo}` : "やり直せる操作はありません"}
+            title={
+              editor.history.redo
+                ? `やり直す（Ctrl+Shift+Z）：${editor.history.redo}`
+                : "やり直せる操作はありません"
+            }
           >
             やり直す
           </button>
@@ -439,7 +621,14 @@ export function App(): React.JSX.Element {
             disabled={!editComp}
             onClick={() =>
               editComp &&
-              commit([{ op: "addLayer", compositionId: editComp.id, index: 0, layer: { name: "ヌル", type: "null" } }])
+              commit([
+                {
+                  op: "addLayer",
+                  compositionId: editComp.id,
+                  index: 0,
+                  layer: { name: "ヌル", type: "null" },
+                },
+              ])
             }
             title="ヌル（描かれない入れ物）を、いちばん手前に足す＝親にして、まとめて動かすため"
           >
@@ -495,7 +684,11 @@ export function App(): React.JSX.Element {
             onToggleReveal={(id) => setRevealed((r) => toggleReveal(r, id))}
             selectedKeys={selectedKeyIds}
             onSelectKeys={setKeyIds}
-            graph={graphOn ? { target: graphTarget, mode: graphMode, onMode: setGraphMode } : undefined}
+            graph={
+              graphOn
+                ? { target: graphTarget, mode: graphMode, onMode: setGraphMode }
+                : undefined
+            }
             onGraphTarget={setGraphTarget}
             onDropAsset={(f) => {
               if (dragAsset) void commit([placeAssetOp(dragAsset, f, compId)]);
@@ -507,10 +700,20 @@ export function App(): React.JSX.Element {
       </section>
 
       <footer className="bar transport">
-        <button type="button" disabled={!comp} onClick={() => void previewApi.seek(0)} title="最初へ（Home）">
+        <button
+          type="button"
+          disabled={!comp}
+          onClick={() => void previewApi.seek(0)}
+          title="最初へ（Home）"
+        >
           ⏮
         </button>
-        <button type="button" disabled={!comp} onClick={() => void previewApi.step(-1)} title="1コマ戻る（←）">
+        <button
+          type="button"
+          disabled={!comp}
+          onClick={() => void previewApi.step(-1)}
+          title="1コマ戻る（←）"
+        >
           ◀
         </button>
         <button
@@ -522,7 +725,12 @@ export function App(): React.JSX.Element {
         >
           {playing ? "⏸" : "▶"}
         </button>
-        <button type="button" disabled={!comp} onClick={() => void previewApi.step(1)} title="1コマ進む（→）">
+        <button
+          type="button"
+          disabled={!comp}
+          onClick={() => void previewApi.step(1)}
+          title="1コマ進む（→）"
+        >
           ▶|
         </button>
         <input
@@ -550,7 +758,9 @@ export function App(): React.JSX.Element {
           {comp ? formatTimecode(frame, comp.fps) : "--:--:--:--"}
         </span>
         <span className="meta">
-          {comp ? `コマ ${frame} ／ ${comp.durationFrames - 1}・${formatFps(comp.fps)}fps` : ""}
+          {comp
+            ? `コマ ${frame} ／ ${comp.durationFrames - 1}・${formatFps(comp.fps)}fps`
+            : ""}
         </span>
         {status && comp && (
           <span className="meta" data-testid="speed">
@@ -570,7 +780,11 @@ export function App(): React.JSX.Element {
 }
 
 /** 素材をタイムラインへ置く取引（`frame` から始まり、いちばん手前に＝AE の型・MV-0008 決定4・7）。 */
-export function placeAssetOp(a: Asset, frame: number, compositionId: string): Op {
+export function placeAssetOp(
+  a: Asset,
+  frame: number,
+  compositionId: string,
+): Op {
   return {
     op: "addLayer",
     compositionId,
@@ -578,4 +792,3 @@ export function placeAssetOp(a: Asset, frame: number, compositionId: string): Op
     layer: { name: a.name, assetId: a.id, inFrame: Math.max(0, frame) },
   };
 }
-

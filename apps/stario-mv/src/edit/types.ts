@@ -153,7 +153,8 @@ export type Op =
   | { op: "setParent"; layerId: string; parentId: string | null; frame: number }
   | { op: "precompose"; layerIds: string[]; name?: string }
   | { op: "setSpeed"; layerId: string; percent: number }
-  | { op: "enableTimeRemap"; layerId: string; enabled: boolean };
+  | { op: "enableTimeRemap"; layerId: string; enabled: boolean }
+  | { op: "applyPreset"; layerIds: string[]; preset: string; atFrame: number };
 
 /** レイヤーを直す編集（値の欄の操作は全部これ）。 */
 export type UpdateOp = Extract<Op, { op: "updateLayer" }>;
