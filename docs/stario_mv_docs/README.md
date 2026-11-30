@@ -24,6 +24,7 @@
 - 動きの道筋と取っ手：[`adr/MV-0016`](adr/MV-0016-motion-path.md)（選んだレイヤーの位置の道筋を描画の核が求めてプレビューに描く・キーと取っ手を掴む・Alt で取っ手を引き出す）
 - 動きのプリセット：[`adr/MV-0017`](adr/MV-0017-motion-presets.md)（値ごとのキーと式を秒で保存・位置と回転は差で当てる・同梱10個前後・AI は一覧と保存と当てる）・正典 [`schemas/mv-preset.schema.json`](schemas/mv-preset.schema.json)
 - 2.5D：[`adr/MV-0018`](adr/MV-0018-2-5d.md)（+z が奥・2ノードのカメラ〔目標点〕・無ければ 50mm 相当の既定のカメラ・続いた 3D はまとまりで画素ごとの奥行き〔交わりも〕・3D は通常の描画モードだけ・被写界深度と光は入れない）
+- γ0.3（音楽）の段階：[`adr/MV-0019`](adr/MV-0019-gamma03-music-plan.md)（①解析〔波形・スペクトラム・拍は自前〕→②マーカー→③音量〔キーフレーム・フェード・そろえはレイヤーごとと書き出しの両方〕→④つなぎ〔拍・音量＋音域・別のレイヤー〕→⑤画面）
 - 元に戻す・自動保存・復旧：[`adr/MV-0009`](adr/MV-0009-undo-history-recovery.md)（画面と AI の取引を1本の履歴に・動画のフォルダの history/ に 200 回分・AI にも undo/redo・錠は OS の錠・壊れたら履歴の最後から開く）
 - プレビュー画面：[`adr/MV-0007`](adr/MV-0007-preview-screen.md)（描画の核の絵を窓へ写す・再生の時計と落としたコマ・外の変更をすぐ映す・操作のキー）
 - プレビューの方式：[`adr/MV-0002`](adr/MV-0002-preview-native-window.md)（ネイティブの窓＋透明な画面を重ねる）・試作の結果 [`research/2026-11-preview-spike.md`](research/2026-11-preview-spike.md)
