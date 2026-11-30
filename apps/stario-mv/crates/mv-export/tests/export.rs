@@ -51,6 +51,8 @@ fn opts(out: &Path) -> ExportOptions {
         out: out.to_path_buf(),
         composition_id: None,
         encoder: None,
+        // 混ぜ方そのものを確かめる検査が多い＝全体のそろえは切っておく（そろえは専用の検査で）
+        loudness: None,
     }
 }
 
@@ -605,5 +607,345 @@ fn 入れ子のタイムリマップは中の音にも効く() {
     }
     // 中の音が終わったあと（中の 2 秒より後＝外の 2 秒より後）は無音
     assert!(pitch(&pcm, 48000.0, 2.2, 2.9) < 1.0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 区間の実効値（ステレオ・左右交互の f32・ch の音）。
+fn rms_ch(pcm: &[f32], rate: f64, ch: usize, from: f64, to: f64) -> f64 {
+    let s: Vec<f64> = pcm[(from * rate) as usize * 2..(to * rate) as usize * 2]
+        .iter()
+        .skip(ch)
+        .step_by(2)
+        .map(|v| f64::from(*v))
+        .collect();
+    (s.iter().map(|x| x * x).sum::<f64>() / s.len() as f64).sqrt()
+}
+
+/// 書き出した MP4 の音（48 kHz・ステレオ・f32）。
+fn decoded(out: &Path) -> Vec<f32> {
+    let o = Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(out)
+        .args(["-ar", "48000", "-ac", "2", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    o.stdout
+        .chunks(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+/// 書き出した MP4 の大きさ（統合ラウドネス, 真のピーク）。
+fn loudness_of(out: &Path) -> (f64, f64) {
+    let o = Command::new(ffmpeg())
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(out)
+        .args(["-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    mv_export::args::parse_ebur128(&String::from_utf8_lossy(&o.stderr)).expect("要約")
+}
+
+fn db_keys(keys: &[(i64, f64)]) -> Animatable {
+    remap_keys(keys)
+}
+
+/// MV-0022 決定1：音量のキーフレームで大きさが変わる（時刻はコンポジションのフレーム）。書き出しとプレビューで同じ。固定値があれば固定値が勝つ。
+#[test]
+fn 音量のキーフレームで大きさが変わる_書き出しもプレビューも() {
+    let dir = tmpdir();
+    let mut p = audio_project(&dir);
+    let id = p.main_composition_id.clone();
+    // 1〜1.45 秒は 0 dB・1.55〜2 秒は -20 dB（レイヤーは 30 フレームから＝キーもコンポジションのフレーム）
+    p.compositions[0].layers.last_mut().unwrap().audio = Some(LayerAudio {
+        volume_db: db_keys(&[(30, 0.0), (44, 0.0), (46, -20.0), (60, -20.0)]),
+        muted: false,
+    });
+    assert!(mv_core::validate::validate(&p).is_empty());
+    let pcm = mv_export::mix_pcm(&p, &id, &dir, &ffmpeg(), 48000)
+        .unwrap()
+        .unwrap();
+    // 元の正弦波（振幅 1/8）の実効値 ≒ 0.0884
+    let (a, b) = (
+        rms_ch(&pcm, 48000.0, 0, 1.05, 1.4),
+        rms_ch(&pcm, 48000.0, 0, 1.6, 1.95),
+    );
+    assert!((a - 0.0884).abs() < 0.006, "0 dB: {a}");
+    assert!((b - 0.00884).abs() < 0.0008, "-20 dB: {b}");
+    assert!(
+        (rms_ch(&pcm, 48000.0, 1, 1.6, 1.95) - b).abs() < 1e-4,
+        "左右とも"
+    );
+    assert!(
+        rms_ch(&pcm, 48000.0, 0, 0.1, 0.9) < 0.002,
+        "見える範囲の前は鳴らない"
+    );
+    // 書き出しも同じ
+    let out = dir.join("k.mp4");
+    export(
+        &mut renderer(),
+        &p,
+        &dir,
+        &opts(&out),
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let enc = decoded(&out);
+    let (ea, eb) = (
+        rms_ch(&enc, 48000.0, 0, 1.05, 1.4),
+        rms_ch(&enc, 48000.0, 0, 1.6, 1.95),
+    );
+    assert!(
+        (ea - a).abs() < 0.004 && (eb - b).abs() < 0.001,
+        "書き出し {ea} {eb} / プレビュー {a} {b}"
+    );
+    // 固定値があれば固定値が勝つ（-6 dB のまま）
+    p.compositions[0].layers.last_mut().unwrap().audio = Some(LayerAudio {
+        volume_db: Animatable {
+            value: Some(AnimValue::Number(-6.0)),
+            ..db_keys(&[(30, 0.0), (60, -20.0)])
+        },
+        muted: false,
+    });
+    let pcm = mv_export::mix_pcm(&p, &id, &dir, &ffmpeg(), 48000)
+        .unwrap()
+        .unwrap();
+    for (from, to) in [(1.05, 1.4), (1.6, 1.95)] {
+        let r = rms_ch(&pcm, 48000.0, 0, from, to);
+        assert!((r - 0.0442).abs() < 0.004, "{from}: {r}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// MV-0022 決定1：入れ子のレイヤーの音量のキーフレームも、外のコンポジションのフレームで効く。
+#[test]
+fn 入れ子の音量のキーフレームも効く() {
+    let dir = tmpdir();
+    let mut p = audio_project(&dir);
+    let mut audio_layer = p.compositions[0].layers.pop().unwrap();
+    audio_layer.audio = Some(LayerAudio {
+        volume_db: Animatable::number(0.0),
+        muted: false,
+    });
+    let mut inner = p.compositions[0].clone();
+    inner.id = new_id(IdKind::Composition);
+    inner.layers = vec![audio_layer];
+    let mut pre = p.compositions[0].layers[1].clone();
+    pre.id = new_id(IdKind::Layer);
+    pre.layer_type = LayerType::Precomp;
+    pre.solid = None;
+    pre.composition_id = Some(inner.id.clone());
+    // 中の 1〜2 秒 → 外の 1.5〜2.0 秒（見える範囲は 60 フレームまで）。外の 52 フレームまで 0 dB・53 から -20 dB
+    pre.start_frame = 15;
+    pre.in_frame = 0;
+    pre.out_frame = 60;
+    pre.audio = Some(LayerAudio {
+        volume_db: db_keys(&[(45, 0.0), (52, 0.0), (53, -20.0)]),
+        muted: false,
+    });
+    p.compositions[0].layers.push(pre);
+    p.compositions.push(inner);
+    let id = p.main_composition_id.clone();
+    let pcm = mv_export::mix_pcm(&p, &id, &dir, &ffmpeg(), 48000)
+        .unwrap()
+        .unwrap();
+    let (a, b) = (
+        rms_ch(&pcm, 48000.0, 0, 1.52, 1.72),
+        rms_ch(&pcm, 48000.0, 0, 1.79, 1.98),
+    );
+    assert!((a - 0.0884).abs() < 0.006, "0 dB: {a}");
+    assert!((b - 0.00884).abs() < 0.0008, "-20 dB: {b}");
+    assert!(
+        rms_ch(&pcm, 48000.0, 0, 1.0, 1.45) < 0.002,
+        "中の音の前は鳴らない"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// MV-0022 決定4：書き出しで全体を目標の大きさにそろえる（一定の量）。尖りは超えるときだけ抑える。無音は触らない。
+#[test]
+fn 書き出しで全体の音をそろえる() {
+    let dir = tmpdir();
+    let p = audio_project(&dir);
+    let out = dir.join("l.mp4");
+    let mut o = opts(&out);
+    o.loudness = Some(mv_export::DEFAULT_LOUDNESS);
+    let r = export(
+        &mut renderer(),
+        &p,
+        &dir,
+        &o,
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let l = r.loudness.expect("そろえた");
+    let gain = l.gain_db.expect("上げ下げした");
+    assert!((gain - (-14.0 - l.measured.integrated_lufs)).abs() < 1e-9);
+    assert!(gain > 3.0, "小さい音は上げる: {l:?}");
+    assert!(!l.limited, "尖りは上限の内: {l:?}");
+    let (i, tp) = loudness_of(&out);
+    assert!((i - (-14.0)).abs() < 0.7, "書き出した音は -14 LUFS: {i}");
+    assert!(tp < -1.0, "{tp}");
+    // 抑揚は変えない＝鳴っている所の大きさが一定の倍率で変わるだけ（そろえない書き出しと比べる）
+    let plain = dir.join("p.mp4");
+    export(
+        &mut renderer(),
+        &p,
+        &dir,
+        &opts(&plain),
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let (x, y) = (decoded(&out), decoded(&plain));
+    let ratio = rms_ch(&x, 48000.0, 0, 1.1, 1.9) / rms_ch(&y, 48000.0, 0, 1.1, 1.9);
+    assert!(
+        (20.0 * ratio.log10() - gain).abs() < 0.3,
+        "{ratio} / {gain}"
+    );
+
+    // 目標をとても大きく＝上げると尖りが上限を超える＝抑える
+    let loud = dir.join("t.mp4");
+    let mut o = opts(&loud);
+    o.loudness = Some(mv_export::LoudnessTarget {
+        target_lufs: 0.0,
+        true_peak_db: -1.0,
+    });
+    let r = export(
+        &mut renderer(),
+        &p,
+        &dir,
+        &o,
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(r.loudness.unwrap().limited, "{:?}", r.loudness);
+    // 上限は混ぜた音（AAC に縮める前）で守る＝-1 dBTP は縮めるときのはみ出しの余白（MV-0022 決定4）
+    let comp = &p.compositions[0];
+    let fps = f64::from(comp.fps.num) / f64::from(comp.fps.den);
+    let inputs = mv_export::audio_inputs(&p, comp, &dir, fps, &ffmpeg()).unwrap();
+    let dur = f64::from(comp.duration_frames) / fps;
+    let t = mv_export::LoudnessTarget {
+        target_lufs: 0.0,
+        true_peak_db: -1.0,
+    };
+    let m = mv_export::measure_loudness(&ffmpeg(), &inputs, dur, None).unwrap();
+    let master = mv_export::master_for(m, t).unwrap();
+    let mastered = mv_export::measure_loudness(&ffmpeg(), &inputs, dur, Some(master)).unwrap();
+    assert!(
+        mastered.true_peak_db <= -1.0 + 0.05,
+        "縮める前の尖りは -1 dBTP まで: {mastered:?}（上げただけなら {}）",
+        m.true_peak_db + master.gain_db
+    );
+    assert!(
+        m.true_peak_db + master.gain_db > 0.0,
+        "抑えなければ超える大きさで確かめる"
+    );
+    let (_, tp) = loudness_of(&loud);
+    assert!(tp < 0.0, "縮めたあとも割れない: {tp}");
+    let enc = decoded(&loud);
+    assert!(
+        rms_ch(&enc, 48000.0, 0, 0.1, 0.9) < 0.002,
+        "抑えても前は無音のまま（遅れを戻す）"
+    );
+
+    // 範囲の外の目標は書き出さない
+    let mut o = opts(&dir.join("x.mp4"));
+    o.loudness = Some(mv_export::LoudnessTarget {
+        target_lufs: 5.0,
+        true_peak_db: -1.0,
+    });
+    let e = export(
+        &mut renderer(),
+        &p,
+        &dir,
+        &o,
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(e, ExportError::BadOption(_)), "{e}");
+    let mut o = opts(&dir.join("x.mp4"));
+    o.loudness = Some(mv_export::LoudnessTarget {
+        target_lufs: -14.0,
+        true_peak_db: -30.0,
+    });
+    assert!(matches!(
+        export(
+            &mut renderer(),
+            &p,
+            &dir,
+            &o,
+            |_, _| {},
+            &AtomicBool::new(false)
+        ),
+        Err(ExportError::BadOption(_))
+    ));
+
+    // ほぼ無音は上げ下げしない
+    let mut q = p.clone();
+    q.compositions[0].layers.last_mut().unwrap().audio = Some(LayerAudio {
+        volume_db: Animatable::number(-120.0),
+        muted: false,
+    });
+    let mut o = opts(&dir.join("s.mp4"));
+    o.loudness = Some(mv_export::DEFAULT_LOUDNESS);
+    let r = export(
+        &mut renderer(),
+        &q,
+        &dir,
+        &o,
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(r.loudness.unwrap().gain_db, None);
+    // 音の無い動画は測らない
+    let silent = parse_project(MINIMAL).unwrap();
+    let mut o = opts(&dir.join("n.mp4"));
+    o.loudness = Some(mv_export::DEFAULT_LOUDNESS);
+    let r = export(
+        &mut renderer(),
+        &silent,
+        &dir,
+        &o,
+        |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(r.loudness.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// MV-0022 決定3：1 つのレイヤーの大きさを、今の音量のまま測る。音の無いレイヤーは知らせる。
+#[test]
+fn レイヤーの音の大きさを測る() {
+    let dir = tmpdir();
+    let mut p = audio_project(&dir);
+    let lid = p.compositions[0].layers.last().unwrap().id.clone();
+    let a = mv_export::layer_loudness(&p, &lid, &dir, &ffmpeg()).unwrap();
+    p.compositions[0].layers.last_mut().unwrap().audio = Some(LayerAudio {
+        volume_db: Animatable::number(0.0),
+        muted: false,
+    });
+    let b = mv_export::layer_loudness(&p, &lid, &dir, &ffmpeg()).unwrap();
+    assert!(
+        (b.integrated_lufs - a.integrated_lufs - 6.0).abs() < 0.1,
+        "-6 dB の差: {a:?} {b:?}"
+    );
+    // ほかのレイヤーのソロに引きずられない
+    p.compositions[0].layers[0].solo = Some(true);
+    let c = mv_export::layer_loudness(&p, &lid, &dir, &ffmpeg()).unwrap();
+    assert!((c.integrated_lufs - b.integrated_lufs).abs() < 1e-9);
+    // 音の無いレイヤー
+    let solid = p.compositions[0].layers[1].id.clone();
+    assert!(matches!(
+        mv_export::layer_loudness(&p, &solid, &dir, &ffmpeg()),
+        Err(ExportError::BadOption(_))
+    ));
+    assert!(mv_export::layer_loudness(&p, "lyr_無い", &dir, &ffmpeg()).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }

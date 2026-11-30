@@ -477,6 +477,40 @@ impl Ops {
                 "sections": mv_audio::sections(&f, &b),
             });
         }
+        // 音の大きさをそろえる下ごしらえ（取引の前の状態で測って書き足す＝取引の中は純粋のまま・MV-0022 決定3）
+        for (i, op) in ops.iter_mut().enumerate() {
+            if op["op"] != "normalizeLoudness" {
+                continue;
+            }
+            let fail = |m: String| {
+                OpError::new(
+                    "opFailed",
+                    format!("{i} 番目の操作（normalizeLoudness）を当てられませんでした。何も変えていません：{m}"),
+                )
+            };
+            let project: mv_core::model::Project =
+                serde_json::from_value(before.clone()).map_err(|e| {
+                    fail(format!(
+                        "動画が形に入らないので測れません（{e}）。先に validate で直してください。"
+                    ))
+                })?;
+            let ffmpeg = mv_export::locate_ffmpeg(self.settings.ffmpeg.as_deref(), &[])
+                .map_err(|e| fail(e.to_string()))?;
+            let m = mv_export::layer_loudness(
+                &project,
+                op["layerId"].as_str().unwrap_or_default(),
+                &dir,
+                &ffmpeg,
+            )
+            .map_err(|e| fail(e.to_string()))?;
+            // 無音（-inf）は -70 より小さい値として渡す（取引の中で断る）
+            let lufs = if m.integrated_lufs.is_finite() {
+                m.integrated_lufs
+            } else {
+                -1000.0
+            };
+            op[tx::RESOLVED_LOUDNESS] = json!({ "measuredLufs": lufs });
+        }
         // 動きのプリセットの下ごしらえ（名前から中身を読む＝取引の中は純粋のまま・MV-0017 決定5）
         let config = settings::config_dir();
         for (i, op) in ops.iter_mut().enumerate() {
@@ -853,6 +887,7 @@ impl Ops {
                 .and_then(Value::as_str)
                 .map(String::from),
             encoder: None,
+            loudness: export_loudness(args.get("loudness"))?,
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let renderer = self.renderer()?;
@@ -863,7 +898,45 @@ impl Ops {
             "frames": r.frames,
             "encoder": r.encoder,
             "audioLayers": r.audio_layers,
+            "loudness": r.loudness.map(|l| json!({
+                "measuredLufs": finite(l.measured.integrated_lufs),
+                "truePeakDb": finite(l.measured.true_peak_db),
+                "gainDb": l.gain_db,
+                "limited": l.limited,
+            })),
         })))
+    }
+}
+
+/// 書き出しの `loudness`（MV-0022 決定4）＝無ければ既定・`false` で切る・`{ targetLufs, truePeakDb }` で変える。
+fn export_loudness(v: Option<&Value>) -> Result<Option<mv_export::LoudnessTarget>, OpError> {
+    let d = mv_export::DEFAULT_LOUDNESS;
+    match v {
+        None | Some(Value::Bool(true)) => Ok(Some(d)),
+        Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Object(o)) => Ok(Some(mv_export::LoudnessTarget {
+            target_lufs: o
+                .get("targetLufs")
+                .and_then(Value::as_f64)
+                .unwrap_or(d.target_lufs),
+            true_peak_db: o
+                .get("truePeakDb")
+                .and_then(Value::as_f64)
+                .unwrap_or(d.true_peak_db),
+        })),
+        Some(_) => Err(OpError::new(
+            "invalidArguments",
+            "loudness は true／false か { targetLufs, truePeakDb } で渡してください。",
+        )),
+    }
+}
+
+/// JSON に入れられる数（無音のピーク -inf は null）。
+fn finite(v: f64) -> Value {
+    if v.is_finite() {
+        json!(v)
+    } else {
+        Value::Null
     }
 }
 
@@ -1130,6 +1203,25 @@ pub fn rfc3339(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 書き出しの音の大きさの指定() {
+        let d = mv_export::DEFAULT_LOUDNESS;
+        assert_eq!(export_loudness(None).unwrap(), Some(d));
+        assert_eq!(export_loudness(Some(&json!(true))).unwrap(), Some(d));
+        assert_eq!(export_loudness(Some(&json!(false))).unwrap(), None);
+        let l = export_loudness(Some(&json!({ "targetLufs": -16 })))
+            .unwrap()
+            .unwrap();
+        assert_eq!((l.target_lufs, l.true_peak_db), (-16.0, -1.0));
+        let l = export_loudness(Some(&json!({ "truePeakDb": -2 })))
+            .unwrap()
+            .unwrap();
+        assert_eq!((l.target_lufs, l.true_peak_db), (-14.0, -2.0));
+        assert!(export_loudness(Some(&json!(-14))).is_err());
+        assert_eq!(finite(f64::NEG_INFINITY), Value::Null);
+        assert_eq!(finite(-3.0), json!(-3.0));
+    }
 
     #[test]
     fn 時刻の書き方() {

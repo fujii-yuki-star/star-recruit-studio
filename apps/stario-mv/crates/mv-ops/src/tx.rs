@@ -36,6 +36,8 @@ pub const TX_OPS: &[&str] = &[
     "updateMarker",
     "removeMarkers",
     "beatsToMarkers",
+    "fadeAudio",
+    "normalizeLoudness",
 ];
 
 /// 取り込みの下ごしらえ（[`crate::import`]）が `importAsset` に書き足す、素材の記録の鍵。
@@ -45,6 +47,11 @@ pub const RESOLVED_ASSET: &str = "$asset";
 pub const RESOLVED_PRESET: &str = "$preset";
 /// 拍の解析の結果（取引の外で解析して `beatsToMarkers` に書き足す＝MV-0021 決定1）。`{ beats, downbeats, sections }`（素材の秒）。
 pub const RESOLVED_BEATS: &str = "$beats";
+
+/// レイヤーの音の大きさを測った結果（取引の外で測って `normalizeLoudness` に書き足す＝MV-0022 決定3）。`{ measuredLufs }`。
+pub const RESOLVED_LOUDNESS: &str = "$loudness";
+/// フェードの「消えている音量」（dB は 0 にできない・-60 dB は曲の中ではほぼ聞こえない＝MV-0022 決定2）。
+pub const FADE_FLOOR_DB: f64 = -60.0;
 
 /// 新しく発行した ID（何番目の操作が、何を作ったか）。
 #[derive(Debug, Clone, PartialEq)]
@@ -498,6 +505,108 @@ pub fn apply_ops_warn(
                     ));
                 }
                 sort_markers(doc, ci);
+            }
+            "fadeAudio" => {
+                // 音のフェード＝音量のキーフレーム（MV-0022 決定2）
+                let id = str_arg(op, "layerId");
+                let (ci, li) = find_layer(doc, id).ok_or_else(|| fail(layer_missing(id)))?;
+                let (_, l) = timed_layer(&doc["compositions"][ci], id).map_err(&fail)?;
+                let len = |k: &str| op.get(k).and_then(Value::as_i64);
+                let (fin, fout) = (len("inFrames"), len("outFrames"));
+                let span = l.out_frame - l.in_frame;
+                if fin.is_none() && fout.is_none() {
+                    return Err(fail(
+                        "inFrames か outFrames のどちらかを渡してください。".into(),
+                    ));
+                }
+                if fin.unwrap_or(0) + fout.unwrap_or(0) > span {
+                    return Err(fail(format!(
+                        "フェードの長さ（入り {}・終わり {}）が「{}」の見える範囲（{span} コマ）より長いか、入りと終わりが重なります。短くしてください。",
+                        fin.unwrap_or(0),
+                        fout.unwrap_or(0),
+                        l.name
+                    )));
+                }
+                let base = l
+                    .audio
+                    .as_ref()
+                    .map(|a| a.volume_db.clone())
+                    .unwrap_or_else(|| mv_core::model::Animatable::number(0.0));
+                let at = |f: i64| {
+                    mv_core::eval::number_at(&base, f as f64).map_err(|e| {
+                        fail(format!(
+                            "「{}」の音量を求められません（{e:?}）。音量の値かキーを直してください。",
+                            l.name
+                        ))
+                    })
+                };
+                // 今のキー（固定値なら無い＝形が両方は許さない）。フェードの範囲の中のキーは消す
+                let mut keys: Vec<Value> =
+                    serde_json::to_value(base.keyframes.clone().unwrap_or_default())
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                let mut add: Vec<(i64, f64)> = Vec::new();
+                let mut drop: Vec<(i64, i64)> = Vec::new();
+                if let Some(n) = fin {
+                    let a = l.in_frame + n;
+                    add.extend([(l.in_frame, FADE_FLOOR_DB), (a, at(a)?)]);
+                    drop.push((l.in_frame, a));
+                }
+                if let Some(n) = fout {
+                    let b = l.out_frame - n;
+                    add.extend([(b, at(b)?), (l.out_frame, FADE_FLOOR_DB)]);
+                    drop.push((b, l.out_frame));
+                }
+                keys.retain(|k| {
+                    let f = k["frame"].as_i64().unwrap_or(i64::MIN);
+                    !drop.iter().any(|(a, b)| (*a..=*b).contains(&f))
+                });
+                for (f, v) in add {
+                    if !keys.iter().any(|k| k["frame"].as_i64() == Some(f)) {
+                        keys.push(json!({ "frame": f, "value": v, "interpolation": "linear" }));
+                    }
+                }
+                keys.sort_by_key(|k| k["frame"].as_i64().unwrap_or(0));
+                let layer = &mut doc["compositions"][ci]["layers"][li];
+                let muted = layer["audio"]["muted"].as_bool().unwrap_or(false);
+                layer["audio"] = json!({ "volumeDb": { "keyframes": keys }, "muted": muted });
+            }
+            "normalizeLoudness" => {
+                // レイヤーの音の大きさをそろえる（MV-0022 決定3）。測るのは取引の外
+                let id = str_arg(op, "layerId");
+                let (ci, li) = find_layer(doc, id).ok_or_else(|| fail(layer_missing(id)))?;
+                let measured = op
+                    .get(RESOLVED_LOUDNESS)
+                    .and_then(|m| m["measuredLufs"].as_f64())
+                    .ok_or_else(|| {
+                        fail("音の大きさを測った結果がありません（すたりおMV の不具合）。".into())
+                    })?;
+                if measured <= mv_export::SILENT_LUFS {
+                    return Err(fail("このレイヤーの音はほぼ無音なので、そろえられません（大きく上げると雑音だけが大きくなる）。".into()));
+                }
+                let target = op
+                    .get("targetLufs")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(mv_export::DEFAULT_LOUDNESS.target_lufs);
+                let delta = target - measured;
+                let layer = &mut doc["compositions"][ci]["layers"][li];
+                if !layer["audio"].is_object() {
+                    layer["audio"] = json!({ "volumeDb": { "value": 0.0 }, "muted": false });
+                }
+                let vol = &mut layer["audio"]["volumeDb"];
+                // 固定値があれば固定値に（固定値が勝つ）・無ければ全部のキーに同じだけ（動きの形は保つ）
+                if let Some(v) = vol.get("value").and_then(Value::as_f64) {
+                    vol["value"] = json!(v + delta);
+                } else if let Some(ks) = vol.get_mut("keyframes").and_then(Value::as_array_mut) {
+                    for k in ks {
+                        if let Some(v) = k["value"].as_f64() {
+                            k["value"] = json!(v + delta);
+                        }
+                    }
+                } else {
+                    vol["value"] = json!(delta);
+                }
             }
             "applyPreset" => {
                 // 動きのプリセットを今の時刻から当てる（MV-0017 決定3）。中身は取引の外で読んである

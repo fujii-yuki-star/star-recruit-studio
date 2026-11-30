@@ -324,6 +324,29 @@
                   "replace": { "type": "boolean" },
                   "sections": { "type": "boolean" }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "layerId"],
+                "description": "音のフェードを音量のキーフレームで付ける（MV-0022 決定2）。inFrames＝入りの長さ（見える範囲の始まりに -60 dB、そこから inFrames 後にその時刻の音量）・outFrames＝終わりの長さ（outFrame の inFrames 前にその時刻の音量、outFrame に -60 dB）。補間は直線。フェードの範囲の中にあった音量のキーは消す（外のキーは残す）。どちらか1つは要る。長さが見える範囲を超える・入りと終わりが重なるなら断る。音を持つレイヤー（音・映像・入れ子）だけ。",
+                "properties": {
+                  "op": { "const": "fadeAudio" },
+                  "layerId": { "type": "string" },
+                  "inFrames": { "type": "integer", "minimum": 1 },
+                  "outFrames": { "type": "integer", "minimum": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "layerId"],
+                "description": "レイヤーの音の大きさをそろえる（MV-0022 決定3）。今の音量のまま（キーフレームも含めて）見える範囲の統合ラウドネス（BS.1770）を測り、targetLufs（既定 -14）との差を音量に足す（固定値なら値に・キーフレームなら全部のキーに同じだけ＝動きの形は保つ）。ほぼ無音（-70 LUFS 以下）なら断る。測るのは取引の外（FFmpeg）。",
+                "properties": {
+                  "op": { "const": "normalizeLoudness" },
+                  "layerId": { "type": "string" },
+                  "targetLufs": { "type": "number", "minimum": -60, "maximum": 0 }
+                }
               }
             ]
           }
@@ -390,7 +413,7 @@
     {
       "name": "exportVideo",
       "title": "書き出す",
-      "description": "MP4（H.264・BT.709・音は AAC）に書き出す。out は利用者が許したフォルダの中だけ。検査に問題があれば書き出さない（先に validate で直す）。終わると出力の場所とコマ数を返す。",
+      "description": "MP4（H.264・BT.709・音は AAC）に書き出す。out は利用者が許したフォルダの中だけ。検査に問題があれば書き出さない（先に validate で直す）。全体の音の大きさは既定で -14 LUFS にそろえる（一定の量だけ上げ下げし、真のピークが -1 dBTP を超えるときだけ尖りを抑える〔上限は AAC に縮める前の音で守る＝縮めたあとは 1 dB ほど上がりうる〕＝MV-0022 決定4・ほぼ無音なら上げ下げしない）。loudness: false で切る・{ targetLufs, truePeakDb } で変える。終わると出力の場所・コマ数・loudness（測った値 measuredLufs・truePeakDb〔無音は null〕・上げ下げした量 gainDb・尖りを抑えたか limited）を返す。",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -398,7 +421,20 @@
         "properties": {
           "project": { "type": "string" },
           "out": { "type": "string" },
-          "compositionId": { "type": "string" }
+          "compositionId": { "type": "string" },
+          "loudness": {
+            "oneOf": [
+              { "type": "boolean" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "targetLufs": { "type": "number", "minimum": -60, "maximum": 0 },
+                  "truePeakDb": { "type": "number", "minimum": -24, "maximum": 0 }
+                }
+              }
+            ]
+          }
         }
       }
     },
