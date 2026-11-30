@@ -42,6 +42,7 @@ import { PreviewOverlay } from "./edit/PreviewOverlay";
 import { AssetsPanel } from "./edit/AssetsPanel";
 import { PresetsPanel } from "./edit/PresetsPanel";
 import { applyPresetOps, presetSource } from "./edit/presets";
+import { FADE_SEC, fadeOp, fpsOf, normalizeOp } from "./edit/audio";
 import {
   addMarkerOp,
   beatsToMarkersOp,
@@ -666,6 +667,39 @@ export function App(): React.JSX.Element {
             title="選んだ音のレイヤーの拍・小節・区切りの候補をマーカーにする（今の拍・小節のマーカーは置き換える）"
           >
             拍をマーカーに
+          </button>
+          <button
+            type="button"
+            disabled={!fadeOp(selectedLayer, "in", fpsOf(editComp))}
+            onClick={() => {
+              const op = fadeOp(selectedLayer, "in", fpsOf(editComp));
+              if (op) void commit([op]);
+            }}
+            title={`選んだ音のレイヤーの始まりを ${FADE_SEC} 秒で大きくする（音量のキーを打つ＝キーを動かせば長さを変えられる）`}
+          >
+            入りのフェード
+          </button>
+          <button
+            type="button"
+            disabled={!fadeOp(selectedLayer, "out", fpsOf(editComp))}
+            onClick={() => {
+              const op = fadeOp(selectedLayer, "out", fpsOf(editComp));
+              if (op) void commit([op]);
+            }}
+            title={`選んだ音のレイヤーの終わりを ${FADE_SEC} 秒で小さくする（音量のキーを打つ）`}
+          >
+            終わりのフェード
+          </button>
+          <button
+            type="button"
+            disabled={!normalizeOp(selectedLayer)}
+            onClick={() => {
+              const op = normalizeOp(selectedLayer);
+              if (op) void commit([op]);
+            }}
+            title="選んだ音のレイヤーの大きさを測って、配信の基準（-14 LUFS）にそろえる（音量を書き換える）"
+          >
+            音量をそろえる
           </button>
           <button
             type="button"

@@ -16,6 +16,7 @@ export const ANIM_PATHS = [
   "/transform/rotationY",
   "/camera/zoom",
   "/camera/pointOfInterest",
+  "/audio/volumeDb",
 ] as const;
 export type AnimPath = (typeof ANIM_PATHS)[number];
 
@@ -92,6 +93,21 @@ const SHAPE_DEFS: PropDef[] = [
     step: 1,
   },
 ];
+
+/** 音量（MV-0022 決定5）＝音を持てるレイヤー（音・映像・入れ子）だけ。dB（0＝元のまま）。 */
+export const VOLUME_DEF: PropDef = {
+  path: "/audio/volumeDb",
+  label: "音量",
+  dims: 1,
+  factor: 1,
+  unit: "dB",
+  step: 0.1,
+};
+
+/** 音を持てるレイヤーか（音・映像・入れ子）。 */
+export function hasSound(l: Layer): boolean {
+  return l.type === "audio" || l.type === "video" || l.type === "precomp";
+}
 
 /** 3D のレイヤー（MV-0018 決定1）＝位置は [x, y, z]・X/Y/Z の回転（AE と同じ並び）。 */
 const TRANSFORM_3D_DEFS: PropDef[] = [
@@ -173,6 +189,7 @@ const CAMERA_DEFS: PropDef[] = [
 export function propDefsFor(l: Layer): PropDef[] {
   if (l.type === "camera") return CAMERA_DEFS;
   const base = l.threeD === true ? TRANSFORM_3D_DEFS : TRANSFORM_DEFS;
+  if (hasSound(l)) return [...base, VOLUME_DEF];
   return l.type === "shape" &&
     (l.shape?.kind === "rectangle" || l.shape?.kind === "ellipse")
     ? [
@@ -201,6 +218,9 @@ export function animAt(
   l: Layer,
   path: AnimPath | "/timeRemap",
 ): Animatable | undefined {
+  // 音量がまだ書かれていない音のレイヤー＝元のまま（0 dB）として扱う（書くときに消音の欄も足す＝`update`）
+  if (path === "/audio/volumeDb" && !l.audio && hasSound(l))
+    return { value: 0 };
   let cur: unknown = l;
   for (const k of keysOf(path)) {
     if (cur == null || typeof cur !== "object") return undefined;
@@ -227,7 +247,11 @@ function update(
   path: AnimPath,
   anim: Record<string, unknown>,
 ): UpdateOp {
-  return { op: "updateLayer", layerId: l.id, patch: nestPatch(path, anim) };
+  const patch = nestPatch(path, anim);
+  // 音の欄が無いレイヤーに音量を書く＝消音の欄も要る（形が両方を求める）
+  if (path === "/audio/volumeDb" && !l.audio)
+    (patch.audio as Record<string, unknown>).muted = false;
+  return { op: "updateLayer", layerId: l.id, patch };
 }
 
 /** 値を数の並びにする（数なら 1 つ）。 */

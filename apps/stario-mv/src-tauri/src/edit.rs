@@ -134,7 +134,13 @@ pub const ANIM_PATHS: &[&str] = &[
     "/transform/rotationY",
     "/camera/zoom",
     "/camera/pointOfInterest",
+    "/audio/volumeDb",
 ];
+
+/// 音を持てるレイヤー（音・映像・入れ子）＝音量の行を出す（MV-0022 決定5）。
+fn has_sound(layer: &Value) -> bool {
+    matches!(layer["type"].as_str(), Some("audio" | "video" | "precomp"))
+}
 
 /// レイヤーの動かせる値を、そのフレームで求める（描画の核と同じ計算＝`mv_core::eval`・画面で書き写さない）。
 /// 答えは `{ "<場所>": 値 }`。その場所が無い・求められない（式など）ものは入れない。
@@ -142,6 +148,10 @@ pub fn eval_values(layer: &Value, frame: i64) -> Value {
     let mut out = serde_json::Map::new();
     for path in ANIM_PATHS {
         let Some(raw) = layer.pointer(path) else {
+            // 音量がまだ書かれていない音のレイヤー＝元のまま（0 dB）
+            if *path == "/audio/volumeDb" && has_sound(layer) {
+                out.insert((*path).to_string(), json!(0.0));
+            }
             continue;
         };
         let Ok(a) = serde_json::from_value::<mv_core::model::Animatable>(raw.clone()) else {
@@ -323,6 +333,26 @@ mod tests {
         assert_eq!(v["/shape/cornerRadius"], json!(8.0));
         assert!(v.get("/transform/opacity").is_none(), "式は求めない");
         assert!(v.get("/transform/anchor").is_none(), "無い所は入れない");
+        assert!(
+            v.get("/audio/volumeDb").is_none(),
+            "音を持てないレイヤーに音量は無い"
+        );
+        // 音量（MV-0022）＝書かれていなければ 0 dB・キーなら求める
+        for t in ["audio", "video", "precomp"] {
+            assert_eq!(
+                eval_values(&json!({ "type": t }), 0)["/audio/volumeDb"],
+                json!(0.0),
+                "{t}"
+            );
+        }
+        assert!(eval_values(&json!({ "type": "image" }), 0)
+            .get("/audio/volumeDb")
+            .is_none());
+        let vol = json!({ "type": "video", "audio": { "muted": false, "volumeDb": { "keyframes": [
+            { "frame": 0, "value": -60, "interpolation": "linear" },
+            { "frame": 10, "value": -6, "interpolation": "linear" }
+        ] } } });
+        assert_eq!(eval_values(&vol, 5)["/audio/volumeDb"], json!(-33.0));
         // キーの前後は端のキーの値
         assert_eq!(
             eval_values(&layer, 0)["/transform/position"],
