@@ -380,6 +380,24 @@
           "overwrite": { "type": "boolean" }
         }
       }
+    },
+    {
+      "name": "analyzeAudio",
+      "title": "音を調べる",
+      "description": "音の素材（音・音つきの映像）を解析する（MV-0020）。長さ・テンポ（BPM）・拍（素材の秒）・小節の頭（素材の秒）・低音／中音／高音の大きさの要約（0〜1 の平均と最大）を返す。時刻は素材の秒＝レイヤーに置いた位置（startFrame）・速度は自分で換算する。曲によって拍は外れる＝beatsPerBar（拍子・既定 4）・bpm（推定を飛ばす）・firstBeatSec（最初の拍＝テンポの格子で置く）で直せる。detail: true なら波形（10 ms ごとの最大と RMS）とスペクトラム（ずらしごとの 3 音域と表示用 24 帯）も 0〜255 で返す（大きい）。結果は動画のフォルダの cache/ に置く（素材の指紋で鍵・消しても作り直せる）。",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetId"],
+        "properties": {
+          "project": { "type": "string" },
+          "assetId": { "type": "string" },
+          "beatsPerBar": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "bpm": { "type": "number", "exclusiveMinimum": 0 },
+          "firstBeatSec": { "type": "number", "minimum": 0 },
+          "detail": { "type": "boolean" }
+        }
+      }
     }
   ]
 }
