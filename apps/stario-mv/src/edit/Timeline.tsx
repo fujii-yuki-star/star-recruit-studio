@@ -6,12 +6,20 @@ import {
   renameOp,
   reorderOps,
   setParentOp,
+  toggle3dOp,
   toggleOp,
   trimInOps,
   trimOutOps,
   withTrial,
 } from "./layerOps";
-import { fitPxPerFrame, frameToX, snapOffset, snapTargets, xToFrame, zoomed } from "./timelineMath";
+import {
+  fitPxPerFrame,
+  frameToX,
+  snapOffset,
+  snapTargets,
+  xToFrame,
+  zoomed,
+} from "./timelineMath";
 import { keyFramesOf } from "./props";
 import {
   clickKey,
@@ -66,13 +74,19 @@ export interface TimelineProps {
   selectedKeys?: ReadonlySet<string>;
   onSelectKeys?: (ids: string[]) => void;
   /** グラフ（MV-0015）＝あれば帯の場所をグラフにする。`target`＝出す値（最後に押した値の行）。 */
-  graph?: { target: { layerId: string; path: KeyPath } | null; mode: GraphMode; onMode: (m: GraphMode) => void };
+  graph?: {
+    target: { layerId: string; path: KeyPath } | null;
+    mode: GraphMode;
+    onMode: (m: GraphMode) => void;
+  };
   /** 値の行（名前か◆）を押した＝グラフに出す値。 */
   onGraphTarget?: (t: { layerId: string; path: KeyPath }) => void;
 }
 
 /** 行＝レイヤーの行か、開いたレイヤーの値の行（`li`＝レイヤーの並びの番号）。 */
-type Row = { kind: "layer"; l: Layer; li: number } | { kind: "prop"; l: Layer; li: number; path: KeyPath };
+type Row =
+  | { kind: "layer"; l: Layer; li: number }
+  | { kind: "prop"; l: Layer; li: number; path: KeyPath };
 
 const NO_KEYS: ReadonlySet<string> = new Set();
 
@@ -86,7 +100,15 @@ type Drag =
       /** 選んでいるものの1つを押した＝動かさずに離したら、それだけを選び直す（AE の型）。 */
       narrowOnClick: boolean;
     }
-  | { kind: "order"; id: string; y0: number; from: number; fromRow: number; to: number; moved: boolean }
+  | {
+      kind: "order";
+      id: string;
+      y0: number;
+      from: number;
+      fromRow: number;
+      to: number;
+      moved: boolean;
+    }
   | {
       kind: "keys";
       x0: number;
@@ -113,7 +135,10 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
   const [renaming, setRenaming] = useState<string | null>(null);
   // 離してから読み直しが届くまでの間も、帯を離した位置に描く（元の位置へ一瞬戻らない）。
   // ⚠️ 状態を消すのに effect を使わない＝「どの並びを見ていたときの試しか」を持ち、並びが替われば使わない
-  const [settling, setSettling] = useState<{ base: readonly Layer[]; ops: Op[] } | null>(null);
+  const [settling, setSettling] = useState<{
+    base: readonly Layer[];
+    ops: Op[];
+  } | null>(null);
   const zoomAnchor = useRef<{ frame: number; offset: number } | null>(null);
   const ruler = useRef<HTMLDivElement>(null);
   // 素材を運んでいる間、落とす時刻（線で見せる）
@@ -156,9 +181,13 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    const measure = (): void => setView({ top: el.scrollTop, height: el.clientHeight || 400 });
+    const measure = (): void =>
+      setView({ top: el.scrollTop, height: el.clientHeight || 400 });
     measure();
-    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    const ro =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
     ro?.observe(el);
     return () => ro?.disconnect();
   }, []);
@@ -177,17 +206,30 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
   shown.forEach((l, li) => {
     rows.push({ kind: "layer", l, li });
     const how = props.revealed?.get(l.id);
-    if (how) for (const path of propRowsFor(l, how)) rows.push({ kind: "prop", l, li, path });
+    if (how)
+      for (const path of propRowsFor(l, how))
+        rows.push({ kind: "prop", l, li, path });
   });
   const selectedKeys = props.selectedKeys ?? NO_KEYS;
   // 掴んで動かしている途中は、選んだキーを動かした先で見せる
   const keySel =
-    drag?.kind === "keys" && drag.moved ? new Set(movedKeyIds(comp, drag.keys, drag.delta)) : selectedKeys;
-  const first = Math.max(0, Math.floor((view.top - RULER_H) / ROW_H) - OVERSCAN);
-  const last = Math.min(rows.length, Math.ceil((view.top + view.height) / ROW_H) + OVERSCAN);
+    drag?.kind === "keys" && drag.moved
+      ? new Set(movedKeyIds(comp, drag.keys, drag.delta))
+      : selectedKeys;
+  const first = Math.max(
+    0,
+    Math.floor((view.top - RULER_H) / ROW_H) - OVERSCAN,
+  );
+  const last = Math.min(
+    rows.length,
+    Math.ceil((view.top + view.height) / ROW_H) + OVERSCAN,
+  );
   const width = NAME_W + frameToX(comp.durationFrames, ppf) + 40;
 
-  const select = (l: Layer, e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): void => {
+  const select = (
+    l: Layer,
+    e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean },
+  ): void => {
     if (e.shiftKey && anchor) {
       props.onSelect(rangeSelect(comp, anchor, l.id), anchor);
     } else if (e.ctrlKey || e.metaKey) {
@@ -218,10 +260,20 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
     const x = e.clientX - r.left;
     const kind = x <= EDGE_PX ? "in" : x >= r.width - EDGE_PX ? "out" : "move";
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    setDrag({ kind, id: l.id, x0: e.clientX, moved: false, ops: [], narrowOnClick });
+    setDrag({
+      kind,
+      id: l.id,
+      x0: e.clientX,
+      moved: false,
+      ops: [],
+      narrowOnClick,
+    });
   };
 
-  const barOps = (d: Extract<Drag, { kind: "move" | "in" | "out" }>, clientX: number): Op[] => {
+  const barOps = (
+    d: Extract<Drag, { kind: "move" | "in" | "out" }>,
+    clientX: number,
+  ): Op[] => {
     const l = layers.find((x) => x.id === d.id);
     if (!l) return [];
     const df = xToFrame(clientX - d.x0, ppf);
@@ -229,26 +281,52 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
       // ⚠️ 選んでいるもの全部を同じだけ動かす（掴んだものが選ばれていなければそれだけ）
       const ids = selected.has(l.id) ? selected : new Set([l.id]);
       const snap = snapping
-        ? snapOffset([l.inFrame + df, l.outFrame + df], snapTargets(comp, playhead, ids), ppf)
+        ? snapOffset(
+            [l.inFrame + df, l.outFrame + df],
+            snapTargets(comp, playhead, ids),
+            ppf,
+          )
         : 0;
       return moveOps(comp, ids, df + snap);
     }
     const only = new Set([l.id]);
     const edge = (d.kind === "in" ? l.inFrame : l.outFrame) + df;
-    const snapped = snapping ? edge + snapOffset([edge], snapTargets(comp, playhead, only), ppf) : edge;
-    return d.kind === "in" ? trimInOps(comp, only, snapped) : trimOutOps(comp, only, snapped);
+    const snapped = snapping
+      ? edge + snapOffset([edge], snapTargets(comp, playhead, only), ppf)
+      : edge;
+    return d.kind === "in"
+      ? trimInOps(comp, only, snapped)
+      : trimOutOps(comp, only, snapped);
   };
 
   // ── 名前の列を掴んで上下へ（重なりの順） ──
-  const startName = (e: React.PointerEvent, l: Layer, index: number, row: number): void => {
+  const startName = (
+    e: React.PointerEvent,
+    l: Layer,
+    index: number,
+    row: number,
+  ): void => {
     if (e.button !== 0 || renaming === l.id) return;
     if ((e.target as HTMLElement).closest("button, input")) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    setDrag({ kind: "order", id: l.id, y0: e.clientY, from: index, fromRow: row, to: index, moved: false });
+    setDrag({
+      kind: "order",
+      id: l.id,
+      y0: e.clientY,
+      from: index,
+      fromRow: row,
+      to: index,
+      moved: false,
+    });
   };
 
   // ── キーを押す・掴んで左右へ（MV-0014 決定2） ──
-  const startKey = (e: React.PointerEvent, l: Layer, path: KeyPath, frame: number): void => {
+  const startKey = (
+    e: React.PointerEvent,
+    l: Layer,
+    path: KeyPath,
+    frame: number,
+  ): void => {
     if (e.button !== 0) return;
     e.stopPropagation();
     const id = keyId({ layerId: l.id, path, frame });
@@ -285,14 +363,22 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
     if (!drag) return;
     if (drag.kind === "order") {
       // 行の数で数える（開いた値の行があっても、その下のレイヤーの位置へ）
-      const r = Math.max(0, Math.min(rows.length - 1, drag.fromRow + Math.round((e.clientY - drag.y0) / ROW_H)));
+      const r = Math.max(
+        0,
+        Math.min(
+          rows.length - 1,
+          drag.fromRow + Math.round((e.clientY - drag.y0) / ROW_H),
+        ),
+      );
       const to = rows[r]?.li ?? drag.from;
-      if (to !== drag.to || !drag.moved) setDrag({ ...drag, to, moved: drag.moved || to !== drag.from });
+      if (to !== drag.to || !drag.moved)
+        setDrag({ ...drag, to, moved: drag.moved || to !== drag.from });
       return;
     }
     if (drag.kind === "keys") {
       const df = xToFrame(e.clientX - drag.x0, ppf);
-      const delta = df + (snapping ? snapOffset([drag.grab + df], [playhead], ppf) : 0);
+      const delta =
+        df + (snapping ? snapOffset([drag.grab + df], [playhead], ppf) : 0);
       const ops = moveKeysOps(comp, drag.keys, delta);
       if (delta !== drag.delta || !drag.moved) {
         props.onTrial(ops.length > 0 ? ops : null);
@@ -351,7 +437,9 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
   // ── 目盛りと今の時刻の線（掴んで動かしている間もプレビューが追う） ──
   const seekAt = (e: React.PointerEvent, el: HTMLElement): void => {
     const x = e.clientX - el.getBoundingClientRect().left;
-    props.onSeek(Math.max(0, Math.min(comp.durationFrames - 1, xToFrame(x, ppf))));
+    props.onSeek(
+      Math.max(0, Math.min(comp.durationFrames - 1, xToFrame(x, ppf))),
+    );
   };
   const [scrubbing, setScrubbing] = useState(false);
 
@@ -363,13 +451,21 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
       className="timeline"
       ref={scroller}
       data-testid="timeline"
-      onScroll={(e) => setView({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight || 400 })}
+      onScroll={(e) =>
+        setView({
+          top: e.currentTarget.scrollTop,
+          height: e.currentTarget.clientHeight || 400,
+        })
+      }
       onPointerMove={onMove}
       onPointerUp={onUp}
       onPointerCancel={onUp}
       onPointerLeave={() => setDropAt(null)}
     >
-      <div className="tl-inner" style={{ width, height: RULER_H + rows.length * ROW_H }}>
+      <div
+        className="tl-inner"
+        style={{ width, height: RULER_H + rows.length * ROW_H }}
+      >
         <div className="tl-ruler-row" style={{ height: RULER_H }}>
           <div className="tl-corner" style={{ width: NAME_W }}>
             {layers.length} レイヤー
@@ -390,12 +486,21 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
             onPointerUp={() => setScrubbing(false)}
           >
             {ticks.map((t) => (
-              <span key={t.frame} className="tl-tick" style={{ left: frameToX(t.frame, ppf) }}>
+              <span
+                key={t.frame}
+                className="tl-tick"
+                style={{ left: frameToX(t.frame, ppf) }}
+              >
                 {t.label}
               </span>
             ))}
             {comp.markers.map((m) => (
-              <span key={m.id} className="tl-marker" style={{ left: frameToX(m.frame, ppf) }} title="マーカー" />
+              <span
+                key={m.id}
+                className="tl-marker"
+                style={{ left: frameToX(m.frame, ppf) }}
+                title="マーカー"
+              />
             ))}
           </div>
         </div>
@@ -415,7 +520,9 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                 <div
                   className="tl-name tl-prop-name"
                   style={{ width: NAME_W }}
-                  onPointerDown={() => props.onGraphTarget?.({ layerId: l.id, path: row.path })}
+                  onPointerDown={() =>
+                    props.onGraphTarget?.({ layerId: l.id, path: row.path })
+                  }
                 >
                   <span className="tl-label">{label}</span>
                 </div>
@@ -423,11 +530,16 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                   className="tl-track"
                   onPointerDown={(e) => {
                     // 何も無い所を押す＝キーの選択を外す
-                    if (e.button === 0 && e.target === e.currentTarget) props.onSelectKeys?.([]);
+                    if (e.button === 0 && e.target === e.currentTarget)
+                      props.onSelectKeys?.([]);
                   }}
                 >
                   {keysAt(l, row.path).map((kf) => {
-                    const id = keyId({ layerId: l.id, path: row.path, frame: kf.frame });
+                    const id = keyId({
+                      layerId: l.id,
+                      path: row.path,
+                      frame: kf.frame,
+                    });
                     return (
                       <span
                         key={kf.frame}
@@ -438,7 +550,9 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                         aria-pressed={keySel.has(id)}
                         title={`${label}のキー（${kf.frame}）＝押して選ぶ（Shift で足す）・掴んで動かす・Delete で消す・Ctrl で直線に・F9 でイージーイーズ・Ctrl+Alt+H で止める`}
                         style={{ left: frameToX(kf.frame, ppf) }}
-                        onPointerDown={(e) => startKey(e, l, row.path, kf.frame)}
+                        onPointerDown={(e) =>
+                          startKey(e, l, row.path, kf.frame)
+                        }
                       />
                     );
                   })}
@@ -448,7 +562,11 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
           }
           const i = row.li;
           const isSel = selected.has(l.id);
-          const dropTarget = drag?.kind === "order" && drag.moved && drag.to === i && drag.id !== l.id;
+          const dropTarget =
+            drag?.kind === "order" &&
+            drag.moved &&
+            drag.to === i &&
+            drag.id !== l.id;
           const how = props.revealed?.get(l.id);
           return (
             <div
@@ -503,6 +621,19 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                   onClick={() => props.onCommit([toggleOp(l, "motionBlur")])}
                 >
                   M
+                </button>
+                <button
+                  type="button"
+                  className="tl-toggle"
+                  aria-label="3D"
+                  aria-pressed={l.threeD === true}
+                  disabled={
+                    l.locked || l.type === "camera" || l.type === "audio"
+                  }
+                  title="3D のレイヤー（奥行き・X/Y の回転・カメラで写る）。外すと奥行きと X/Y の回転は捨てる"
+                  onClick={() => props.onCommit([toggle3dOp(l)])}
+                >
+                  3D
                 </button>
                 <button
                   type="button"
@@ -562,10 +693,14 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                 <div
                   className={`tl-bar type-${l.type}${l.enabled ? "" : " off"}${l.locked ? " locked" : ""}`}
                   data-testid={`bar-${l.id}`}
-                  style={{ left: frameToX(l.inFrame, ppf), width: Math.max(2, frameToX(l.outFrame - l.inFrame, ppf)) }}
+                  style={{
+                    left: frameToX(l.inFrame, ppf),
+                    width: Math.max(2, frameToX(l.outFrame - l.inFrame, ppf)),
+                  }}
                   onPointerDown={(e) => startBar(e, l)}
                   onDoubleClick={() => {
-                    if (l.type === "precomp" && l.compositionId) props.onOpenNested?.(l.compositionId);
+                    if (l.type === "precomp" && l.compositionId)
+                      props.onOpenNested?.(l.compositionId);
                   }}
                   title={
                     l.type === "precomp"
@@ -590,7 +725,12 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
         {props.graph && (
           <div
             className="tl-graph"
-            style={{ left: NAME_W, top: view.top + RULER_H, width: width - NAME_W, height: Math.max(80, view.height - RULER_H) }}
+            style={{
+              left: NAME_W,
+              top: view.top + RULER_H,
+              width: width - NAME_W,
+              height: Math.max(80, view.height - RULER_H),
+            }}
           >
             {(() => {
               const t = props.graph.target;
@@ -616,14 +756,24 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
                   }}
                 />
               ) : (
-                <p className="muted graph-empty">キーフレームのある値の行（名前か◆）を押すと、ここにグラフが出ます。</p>
+                <p className="muted graph-empty">
+                  キーフレームのある値の行（名前か◆）を押すと、ここにグラフが出ます。
+                </p>
               );
             })()}
           </div>
         )}
-        <div className="tl-playhead" data-testid="playhead" style={{ left: NAME_W + head }} />
+        <div
+          className="tl-playhead"
+          data-testid="playhead"
+          style={{ left: NAME_W + head }}
+        />
         {props.assetDragging && dropAt != null && (
-          <div className="tl-drop" data-testid="drop-line" style={{ left: NAME_W + frameToX(dropAt, ppf) }} />
+          <div
+            className="tl-drop"
+            data-testid="drop-line"
+            style={{ left: NAME_W + frameToX(dropAt, ppf) }}
+          />
         )}
       </div>
     </div>
@@ -631,7 +781,10 @@ export function Timeline(props: TimelineProps): React.JSX.Element {
 }
 
 /** 目盛り（画素の間隔が詰まりすぎない秒の刻み）。 */
-export function rulerTicks(comp: Composition, ppf: number): { frame: number; label: string }[] {
+export function rulerTicks(
+  comp: Composition,
+  ppf: number,
+): { frame: number; label: string }[] {
   const fps = comp.fps.num / comp.fps.den;
   const steps = [1 / fps, 0.5, 1, 2, 5, 10, 30, 60, 300];
   const step = steps.find((s) => s * fps * ppf >= 70) ?? 600;
@@ -640,7 +793,10 @@ export function rulerTicks(comp: Composition, ppf: number): { frame: number; lab
     const frame = Math.round(t * fps);
     const s = Math.floor(t);
     const f = frame - Math.round(s * fps);
-    out.push({ frame, label: `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}${f ? `+${f}` : ""}` });
+    out.push({
+      frame,
+      label: `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}${f ? `+${f}` : ""}`,
+    });
   }
   return out;
 }
