@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "0.1.0",
+  "format": "stario-mv-preset",
+  "name": "すべり込む（左から）",
+  "description": "今いる場所へ、0.6秒ですべり込んで止まる（位置は差で当てる）。",
+  "properties": [
+    {
+      "path": "/transform/position",
+      "relative": true,
+      "keyframes": [
+        {
+          "time": 0,
+          "value": [
+            -400,
+            0
+          ],
+          "interpolation": "bezier",
+          "easeOut": [
+            0.33,
+            1
+          ]
+        },
+        {
+          "time": 0.6,
+          "value": [
+            0,
+            0
+          ],
+          "interpolation": "linear",
+          "easeIn": [
+            0.68,
+            1
+          ]
+        }
+      ]
+    }
+  ]
+}

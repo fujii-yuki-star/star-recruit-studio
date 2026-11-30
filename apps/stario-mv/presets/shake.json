@@ -1,0 +1,49 @@
+{
+  "schemaVersion": "0.1.0",
+  "format": "stario-mv-preset",
+  "name": "ゆれる",
+  "description": "左右に小さくゆれて元に戻る（回転は差で当てる）。",
+  "properties": [
+    {
+      "path": "/transform/rotation",
+      "relative": true,
+      "keyframes": [
+        {
+          "time": 0,
+          "value": 0,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.1,
+          "value": 8,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.2,
+          "value": -8,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.3,
+          "value": 6,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.4,
+          "value": -6,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.5,
+          "value": 3,
+          "interpolation": "linear"
+        },
+        {
+          "time": 0.6,
+          "value": 0,
+          "interpolation": "linear"
+        }
+      ]
+    }
+  ]
+}

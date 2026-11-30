@@ -31,11 +31,14 @@ pub const TX_OPS: &[&str] = &[
     "updateProject",
     "importAsset",
     "removeAsset",
+    "applyPreset",
 ];
 
 /// 取り込みの下ごしらえ（[`crate::import`]）が `importAsset` に書き足す、素材の記録の鍵。
 /// ⚠️ ここ（純粋）ではファイルを調べない・写さない＝調べた結果だけを受け取る。
 pub const RESOLVED_ASSET: &str = "$asset";
+/// プリセットの中身（取引の外で名前から読んで `applyPreset` に書き足す＝MV-0017 決定5）。
+pub const RESOLVED_PRESET: &str = "$preset";
 
 /// 新しく発行した ID（何番目の操作が、何を作ったか）。
 #[derive(Debug, Clone, PartialEq)]
@@ -363,6 +366,28 @@ pub fn apply_ops_warn(
                         "「{}」の変形にキーフレームか式があります。速度を変えても、それらの時刻は動きません（AE の時間伸縮と違います）。",
                         l.name
                     ));
+                }
+            }
+            "applyPreset" => {
+                // 動きのプリセットを今の時刻から当てる（MV-0017 決定3）。中身は取引の外で読んである
+                let preset = op.get(RESOLVED_PRESET).cloned().ok_or_else(|| {
+                    fail("プリセットの中身がありません（すたりおMV の不具合）。".into())
+                })?;
+                let at = op.get("atFrame").and_then(Value::as_i64).unwrap_or(0);
+                for id in op["layerIds"].as_array().into_iter().flatten() {
+                    let id = id.as_str().unwrap_or_default();
+                    let (ci, li) = find_layer(doc, id).ok_or_else(|| fail(layer_missing(id)))?;
+                    let fps = {
+                        let f = &doc["compositions"][ci]["fps"];
+                        f["num"].as_f64().unwrap_or(30.0) / f["den"].as_f64().unwrap_or(1.0)
+                    };
+                    crate::preset::apply_to_layer(
+                        &mut doc["compositions"][ci]["layers"][li],
+                        &preset,
+                        at,
+                        fps,
+                        warnings,
+                    );
                 }
             }
             "enableTimeRemap" => {

@@ -260,6 +260,18 @@
                   "op": { "const": "removeAsset" },
                   "assetId": { "type": "string" }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["op", "layerIds", "preset", "atFrame"],
+                "description": "動きのプリセットを当てる（MV-0017 決定3）。preset は listPresets の名前。プリセットの 0 秒を atFrame に置き、値ごとに、プリセットが覆う区間の今のキーを消してプリセットのキーを入れる（外のキーは残す・固定値だった値はキーフレームになる・式のプリセットは式に置き換える）。位置と回転（relative）は、そのレイヤーの atFrame の値に差を足す。レイヤーに無い値・次元の違い・錠のかかったレイヤーは飛ばして warnings で知らせる。",
+                "properties": {
+                  "op": { "const": "applyPreset" },
+                  "layerIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                  "preset": { "type": "string", "minLength": 1 },
+                  "atFrame": { "type": "integer" }
+                }
               }
             ]
           }
@@ -335,6 +347,37 @@
           "project": { "type": "string" },
           "out": { "type": "string" },
           "compositionId": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "listPresets",
+      "title": "動きのプリセットの一覧",
+      "description": "動きのプリセット（MV-0017）の一覧＝同梱（builtin: true・書き換えられない）と、利用者の置き場（設定の置き場の presets/）のもの。名前・説明・中の値の道（path）・差で当てる値か（relative）・長さ（秒）を返す。full: true なら中身もそのまま返す。読めないファイルは broken に理由と並べる（一覧には出さない）。当てるのは applyTransaction の applyPreset。",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "full": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "savePreset",
+      "title": "動きのプリセットを保存する",
+      "description": "レイヤーの選んだ値（properties＝値の道の並び・例 /transform/position）のキーフレームか式から、動きのプリセットを作って利用者の置き場へ保存する（MV-0017）。固定値だけの値は断る。キーの時刻は秒にし、いちばん早いキーを 0 にする。位置と回転は referenceFrame（既定＝その値の最初のキー）の値からの差で持つ（当てるレイヤーの今の値に足すため）。同じ名前があれば overwrite: true が無ければ断る。同梱の名前は使えない。",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layerId", "properties", "name"],
+        "properties": {
+          "project": { "type": "string" },
+          "layerId": { "type": "string" },
+          "properties": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "description": { "type": "string" },
+          "referenceFrame": { "type": "integer" },
+          "overwrite": { "type": "boolean" }
         }
       }
     }
